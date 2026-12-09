@@ -359,8 +359,8 @@ class TestValidateBlockChunkSizeConfig:
     """Construction-time validation of the block/chunk size configuration:
     ``tokens_per_block`` (engine KV cache spec) must pack whole
     ``slots_per_block`` (registered tensor batch dimension), an LMCache chunk
-    must span whole paged blocks, and a sub-chunk sliding window must cover
-    whole paged blocks.
+    must span whole paged blocks. A sub-chunk sliding window need not cover
+    whole paged blocks: it is rounded up to them.
     """
 
     def _validate(
@@ -392,12 +392,13 @@ class TestValidateBlockChunkSizeConfig:
         with pytest.raises(ValueError, match="lmcache_tokens_per_chunk"):
             self._validate(slots=1, tokens=96, chunk=256)
 
-    def test_subchunk_window_not_block_aligned_raises(self):
-        # A sub-chunk window of 100 tokens does not cover whole 16-token
-        # blocks, so the transfer slot count would disagree with the kept
-        # block IDs.
-        with pytest.raises(ValueError, match="sliding window"):
-            self._validate(slots=16, tokens=16, sw=100)
+    def test_subchunk_window_not_block_aligned_is_accepted(self):
+        # The transfer path rounds a 100-token window up to whole 16-token
+        # blocks, so the slot count and the kept block IDs agree.
+        self._validate(slots=16, tokens=16, sw=100)
+        # Qwen hybrid: a 2048-token window in 2176-token blocks aligned to
+        # the Mamba page.
+        self._validate(slots=2176, tokens=2176, chunk=4352, sw=2048)
 
 
 class TestKernelGroupIdentity:
@@ -689,6 +690,33 @@ class TestKernelAndObjectGroups:
                 chunk_tokens
             )
 
+    @pytest.mark.parametrize(
+        "sw_size_tokens,expected",
+        [(40, 64), (64, 64), (1, 32), (250, 256)],
+        ids=["round-up", "aligned", "one-token", "to-chunk"],
+    )
+    def test_subchunk_window_rounds_up_to_whole_blocks(
+        self, sw_size_tokens: int, expected: int
+    ):
+        # 32-token blocks; the window ends on a block boundary at the chunk
+        # end, so it needs the trailing cdiv(window, 32) blocks, no more than
+        # the chunk.
+        tensors = [torch.randn(2, 32, 32, 8, 64, dtype=torch.float16) for _ in range(2)]
+        manager = _build_manager(
+            tensors,
+            engine_group_infos=[
+                EngineGroupInfo(0, (0,)),
+                EngineGroupInfo(1, (1,), sw_size_tokens=sw_size_tokens),
+            ],
+            separate_object_groups=True,
+        )
+        chunk = manager.get_subchunk_sw_size_tokens(0)
+        assert chunk == 256
+        window = manager.get_subchunk_sw_size_tokens(1)
+        assert window == expected
+        assert manager.calculate_num_blocks(1, window) == -(-expected // 32)
+        assert manager.get_slots_per_chunk_in_sw(1) == expected
+
     def test_object_group_separation_disabled_ignores_aux_flag(self):
         # With separation off, the extra-group tag has no effect: everything
         # still collapses into the single fused object group.
@@ -728,15 +756,16 @@ class TestKernelAndObjectGroups:
         )
         assert [g.sw_size_tokens for g in manager.kernel_groups] == [-1, 64]
 
-    def test_subchunk_window_not_block_aligned_rejected(self):
-        # A 64-token window over 256-slot blocks does not cover whole blocks;
-        # construction fails loudly instead of mistransferring.
+    def test_subchunk_window_smaller_than_a_block_keeps_the_block(self):
+        # A 64-token window over 256-slot blocks lies in the chunk's last
+        # block, which here is the whole chunk.
         tensors = [torch.randn(2, 32, 256, 8, 64, dtype=torch.float16)]
-        with pytest.raises(ValueError, match="sliding window"):
-            _build_manager(
-                tensors,
-                engine_group_infos=[EngineGroupInfo(0, (0,), sw_size_tokens=64)],
-            )
+        manager = _build_manager(
+            tensors,
+            engine_group_infos=[EngineGroupInfo(0, (0,), sw_size_tokens=64)],
+        )
+        assert manager.get_subchunk_sw_size_tokens(0) == 256
+        assert manager.calculate_num_blocks(0, 256) == 1
 
     def test_subchunk_sw_size_tokens(self):
         # lmcache chunk size is 256 (default), 32-slot blocks. Sub-chunk

@@ -643,22 +643,33 @@ class KVLayerGroupsManager:
         This is for the models like DSV4 where the sliding window size is
         smaller than the tokens in a single lmcache chunk.
 
+        A window that does not end on a paged block boundary is rounded up to
+        whole blocks: a chunk ends on a block boundary, so its trailing
+        window lies in the last ``cdiv(window, tokens_per_block)`` blocks.
+        This happens when the engine inflates the attention block of a
+        hybrid model past the window (e.g. a Qwen hybrid with a 2048-token
+        window and 2176-token blocks aligned to its Mamba page).
+
         Args:
             kernel_group_idx: 0-based kernel group index.
 
         Returns:
-            The sub-chunk sliding window size. Will be the same as the
-            chunk size for non-slding-window models or big-sliding-
-            window models.
+            The sub-chunk sliding window size, a whole number of blocks. Will
+            be the same as the chunk size for non-slding-window models or
+            big-sliding-window models.
         """
-        sw_size_tokens = self._kernel_groups[kernel_group_idx].sw_size_tokens
+        group = self._kernel_groups[kernel_group_idx]
+        sw_size_tokens = group.sw_size_tokens
+        chunk_size = self._lmcache_tokens_per_chunk
         # full_sw_kv: report the full chunk as the window so store/transfer keep
         # every block (chunk stays valid for reuse at any position).
         if self._full_sw_kv:
-            return self._lmcache_tokens_per_chunk
-        if sw_size_tokens == -1 or sw_size_tokens >= self._lmcache_tokens_per_chunk:
-            return self._lmcache_tokens_per_chunk
-        return sw_size_tokens
+            return chunk_size
+        if sw_size_tokens == -1 or sw_size_tokens >= chunk_size:
+            return chunk_size
+        tokens_per_block = group.tokens_per_block
+        window_blocks = -(-sw_size_tokens // tokens_per_block)
+        return min(chunk_size, window_blocks * tokens_per_block)
 
     def get_kernel_group_window_chunks(self, kernel_group_idx: int) -> int:
         """Trailing LMCache chunks one kernel group needs for a cache hit.
@@ -844,8 +855,10 @@ class KVLayerGroupsManager:
                   ``slots_per_block``
                 - ``lmcache_tokens_per_chunk`` is not a whole multiple of
                   ``tokens_per_block``
-                - a sub-chunk sliding window is not a whole multiple of
-                  ``tokens_per_block``
+
+        A sub-chunk sliding window that is not a whole multiple of
+        ``tokens_per_block`` is accepted: the transfer path rounds it up to
+        whole blocks (see :meth:`get_subchunk_sw_size_tokens`).
         """
         if tokens_per_block % slots_per_block != 0:
             raise ValueError(
@@ -862,10 +875,14 @@ class KVLayerGroupsManager:
             0 < sw_size_tokens < lmcache_tokens_per_chunk
             and sw_size_tokens % tokens_per_block != 0
         ):
-            raise ValueError(
-                f"group {group_idx}: sub-chunk sliding window size "
-                f"{sw_size_tokens} must be a multiple of tokens_per_block "
-                f"{tokens_per_block}"
+            logger.info(
+                "group %d: sub-chunk sliding window %d is not a multiple of "
+                "tokens_per_block %d; storing the trailing %d block(s) of each "
+                "chunk",
+                group_idx,
+                sw_size_tokens,
+                tokens_per_block,
+                -(-sw_size_tokens // tokens_per_block),
             )
         if slots_per_block != tokens_per_block:
             logger.info(
