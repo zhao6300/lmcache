@@ -12,7 +12,7 @@ import threading
 import pytest
 
 # First Party
-from lmcache.v1.system_detection import (
+from lmcache.v1.common.system_detection import (
     NumaTopology,
     bind_memory_to_node,
     parse_cpu_list,

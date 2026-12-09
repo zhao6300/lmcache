@@ -5,9 +5,9 @@
 import pytest
 
 # First Party
+from lmcache.v1.common.system_detection import NumaTopology
 from lmcache.v1.distributed import config as distributed_config
 from lmcache.v1.distributed.config import StorageManagerConfig, parse_args
-from lmcache.v1.system_detection import NumaTopology
 
 GIB = 1 << 30
 TOPOLOGY = NumaTopology(

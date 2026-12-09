@@ -16,8 +16,9 @@ validation enforces that.
 """
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.object_group_classifier import (
     ObjectGroupClass,
     ObjectGroupClassifier,
@@ -49,11 +50,18 @@ class DeferWindowedStorePolicy(StorePolicy):
     :class:`ObjectGroupClassifier`, which is itself thread-safe.
 
     Args:
+        l1_managers: Every L1 manager of the storage manager, in
+            write-placement order.
         classifier: Registry that maps a key's model and object group to its
             cross-chunk reuse class.
     """
 
-    def __init__(self, classifier: ObjectGroupClassifier) -> None:
+    def __init__(
+        self,
+        l1_managers: list[L1ManagerInterface],
+        classifier: ObjectGroupClassifier,
+    ) -> None:
+        super().__init__(l1_managers)
         self._classifier = classifier
 
     def select_store_targets(
@@ -93,6 +101,7 @@ class DeferWindowedStorePolicy(StorePolicy):
     def select_l1_deletions(
         self,
         keys: list[ObjectKey],
+        adapter: L2AdapterDescriptor,
     ) -> list[ObjectKey]:
         """
         Never delete from L1.
@@ -102,6 +111,7 @@ class DeferWindowedStorePolicy(StorePolicy):
 
         Args:
             keys: Keys that were successfully stored to L2.
+            adapter: Descriptor of the L2 adapter that stored them.
 
         Returns:
             Empty list (keep all keys in L1).

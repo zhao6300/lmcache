@@ -10,6 +10,7 @@ import pytest
 import torch
 
 # First Party
+from lmcache.v1.common.system_detection import NumaTopology
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
@@ -20,7 +21,6 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.storage_controllers import write_policy
 from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
-from lmcache.v1.system_detection import NumaTopology
 import lmcache.v1.memory_management as memory_management
 
 pytestmark = pytest.mark.no_shared_allocator

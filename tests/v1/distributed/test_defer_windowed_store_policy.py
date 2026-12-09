@@ -78,7 +78,7 @@ def make_hybrid_policy() -> DeferWindowedStorePolicy:
     """Create a policy whose classifier knows the hybrid test model."""
     classifier = ObjectGroupClassifier()
     classifier.register(MODEL_NAME, HYBRID_DESC)
-    return DeferWindowedStorePolicy(classifier)
+    return DeferWindowedStorePolicy([], classifier)
 
 
 # =============================================================================
@@ -165,7 +165,7 @@ class TestDeferWindowedStoreTargets:
     def test_classification_follows_late_registration(self):
         """A model registered after construction is classified from then on."""
         classifier = ObjectGroupClassifier()
-        policy = DeferWindowedStorePolicy(classifier)
+        policy = DeferWindowedStorePolicy([], classifier)
         keys = [make_object_key(0, WINDOWED_GROUP)]
         adapters = [make_descriptor(0)]
 
@@ -187,13 +187,13 @@ class TestDeferWindowedL1Deletions:
             make_object_key(2, model_name="other_model"),
         ]
 
-        assert policy.select_l1_deletions(keys) == []
+        assert policy.select_l1_deletions(keys, make_descriptor(0)) == []
 
     def test_empty_input(self):
         """An empty batch yields an empty deletion list."""
         policy = make_hybrid_policy()
 
-        assert policy.select_l1_deletions([]) == []
+        assert policy.select_l1_deletions([], make_descriptor(0)) == []
 
 
 class TestDeferWindowedRegistration:
@@ -204,7 +204,7 @@ class TestDeferWindowedRegistration:
         classifier = ObjectGroupClassifier()
         classifier.register(MODEL_NAME, HYBRID_DESC)
 
-        policy = create_store_policy("defer_windowed", classifier)
+        policy = create_store_policy("defer_windowed", [], classifier)
 
         assert isinstance(policy, DeferWindowedStorePolicy)
         keys = [make_object_key(0, WINDOWED_GROUP)]
@@ -215,7 +215,7 @@ class TestDeferWindowedRegistration:
         classifier = ObjectGroupClassifier()
         classifier.register(MODEL_NAME, HYBRID_DESC)
 
-        policy = create_store_policy("default", classifier)
+        policy = create_store_policy("default", [], classifier)
 
         keys = [
             make_object_key(0, WHOLE_PREFIX_GROUP),
@@ -294,7 +294,7 @@ class TestDeferWindowedStoreController:
             l1_manager=l1_manager,
             l2_adapters=[adapter],
             adapter_descriptors=[make_descriptor(0)],
-            policy=create_store_policy("defer_windowed", classifier),
+            policy=create_store_policy("defer_windowed", [], classifier),
         )
         ctrl.start()
 

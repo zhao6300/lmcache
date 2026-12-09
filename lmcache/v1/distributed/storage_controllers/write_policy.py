@@ -14,9 +14,9 @@ from abc import ABC, abstractmethod
 import torch
 
 # First Party
+from lmcache.v1.common.system_detection import NumaTopology, get_numa_topology
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
-from lmcache.v1.system_detection import NumaTopology, get_numa_topology
 
 
 class WritePolicy(ABC):

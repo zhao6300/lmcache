@@ -11,9 +11,8 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
-from lmcache.utils import EngineType
 from lmcache.v1.client.transport.factory import RequestClientFactory
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -23,9 +22,9 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.mp_observability.config import DEFAULT_OBSERVABILITY_CONFIG
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
-from lmcache.v1.multiprocess.transport.base import RequestClient
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
+from lmcache.v1.transport.request_client import RequestClient
 
 # Configuration constants
 SERVER_HOST = "localhost"
@@ -34,8 +33,8 @@ CHUNK_SIZE = 256
 CPU_BUFFER_SIZE = 5.0
 DEFAULT_TIMEOUT = 20.0
 pytestmark = pytest.mark.cuda
-RequestTransport = Literal["zmq", "grpc"]
-REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("zmq", "grpc")
+RequestTransport = Literal["grpc"]
+REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("grpc",)
 
 
 def _has_working_new_shared_cuda() -> bool:
@@ -323,8 +322,7 @@ def client(
     """
     Fixture that provides a request client for each test function.
     """
-    scheme = "tcp" if request_transport == "zmq" else "grpc"
-    server_url = f"{scheme}://{SERVER_HOST}:{SERVER_PORT}"
+    server_url = f"{request_transport}://{SERVER_HOST}:{SERVER_PORT}"
     client = RequestClientFactory.create(server_url)
     yield client
     # Client cleanup
@@ -358,7 +356,7 @@ def registered_instance(
     # Register KV cache. No engine group infos are sent, so the server
     # detects ``slots_per_block`` from the tensors and treats every group
     # as uncompressed (``compress_ratio == 1``).
-    register_future = client.register_kv_cache(
+    future = client.register_kv_cache(
         instance_id,
         client_context.get_kv_cache(),
         "testmodel",
@@ -366,9 +364,11 @@ def registered_instance(
         EngineType.VLLM,
         {},
         [],
+        None,
+        256,
     )
-    register_result = register_future.result(timeout=DEFAULT_TIMEOUT)
-    assert register_result.succeed
+    result = future.result(timeout=DEFAULT_TIMEOUT)
+    assert result is None, "Register should return None"
 
     yield instance_id
 
@@ -378,8 +378,7 @@ def registered_instance(
         # retrieve paths can leave completed entries read-locked briefly, and
         # non-force clear intentionally preserves those objects.
         client.clear(force=True).result(timeout=DEFAULT_TIMEOUT)
-        unregister_future = client.unregister_kv_cache(instance_id)
-        unregister_future.result(timeout=DEFAULT_TIMEOUT)
+        client.unregister_kv_cache(instance_id).result(timeout=DEFAULT_TIMEOUT)
     except Exception as e:
         print(f"Error during unregister: {e}")
 
@@ -406,7 +405,7 @@ def test_register_unregister_kv_cache(
 
     # Register. No engine group infos: geometry is detected from the
     # tensors (uncompressed).
-    register_future = client.register_kv_cache(
+    future = client.register_kv_cache(
         instance_id,
         client_context.get_kv_cache(),
         "testmodel",
@@ -414,14 +413,15 @@ def test_register_unregister_kv_cache(
         EngineType.VLLM,
         {},
         [],
+        None,
+        256,
     )
-    register_result = register_future.result(timeout=DEFAULT_TIMEOUT)
-    assert register_result.succeed
+    result = future.result(timeout=DEFAULT_TIMEOUT)
+    assert result is None
 
     # Unregister
-    unregister_future = client.unregister_kv_cache(instance_id)
-    unregister_result = unregister_future.result(timeout=DEFAULT_TIMEOUT)
-    assert unregister_result is None
+    result = client.unregister_kv_cache(instance_id).result(timeout=DEFAULT_TIMEOUT)
+    assert result is None
 
 
 def test_store_and_lookup(

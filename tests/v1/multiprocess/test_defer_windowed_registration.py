@@ -57,6 +57,7 @@ requires_torch_runtime = pytest.mark.skipif(
 )
 
 MODEL_NAME = "hybrid_model"
+CHUNK_SIZE = 256
 
 # Group 0 needs the whole prefix, group 1 is windowed with 4 chunks.
 HYBRID_DESC = AttnWindowDesc(num_chunks_in_sw=[-1, 4])
@@ -127,7 +128,7 @@ class TestRegistrationHook:
         assert classifier.classify(make_object_key(0)) is ObjectGroupClass.UNKNOWN
 
         server_context.layout_desc_registry.register(
-            MODEL_NAME, 1, make_layout(), attn_desc=HYBRID_DESC
+            MODEL_NAME, 1, make_layout(), CHUNK_SIZE, "blake3", attn_desc=HYBRID_DESC
         )
 
         assert classifier.classify(make_object_key(0)) is ObjectGroupClass.WHOLE_PREFIX
@@ -137,8 +138,12 @@ class TestRegistrationHook:
         """The layout survives until the last worker unregisters."""
         classifier = server_context.storage_manager.object_group_classifier
         registry = server_context.layout_desc_registry
-        registry.register(MODEL_NAME, 1, make_layout(), attn_desc=HYBRID_DESC)
-        registry.register(MODEL_NAME, 1, make_layout(), attn_desc=HYBRID_DESC)
+        registry.register(
+            MODEL_NAME, 1, make_layout(), CHUNK_SIZE, "blake3", attn_desc=HYBRID_DESC
+        )
+        registry.register(
+            MODEL_NAME, 1, make_layout(), CHUNK_SIZE, "blake3", attn_desc=HYBRID_DESC
+        )
 
         registry.unregister(MODEL_NAME, 1)
         assert classifier.classify(make_object_key(1)) is ObjectGroupClass.WINDOWED
@@ -150,8 +155,12 @@ class TestRegistrationHook:
         """Attention windows do not depend on the tensor-parallel world size."""
         classifier = server_context.storage_manager.object_group_classifier
         registry = server_context.layout_desc_registry
-        registry.register(MODEL_NAME, 1, make_layout(), attn_desc=HYBRID_DESC)
-        registry.register(MODEL_NAME, 8, make_layout(), attn_desc=HYBRID_DESC)
+        registry.register(
+            MODEL_NAME, 1, make_layout(), CHUNK_SIZE, "blake3", attn_desc=HYBRID_DESC
+        )
+        registry.register(
+            MODEL_NAME, 8, make_layout(), CHUNK_SIZE, "blake3", attn_desc=HYBRID_DESC
+        )
 
         registry.unregister(MODEL_NAME, 8)
         assert classifier.classify(make_object_key(1)) is ObjectGroupClass.WINDOWED
@@ -167,7 +176,9 @@ class TestConflictingLayoutForwarding:
         """A KV-cache registration never fails over a classifier conflict."""
         classifier = ObjectGroupClassifier()
         registry = LayoutDescRegistry(classifier)
-        registry.register(MODEL_NAME, 1, make_layout(), attn_desc=HYBRID_DESC)
+        registry.register(
+            MODEL_NAME, 1, make_layout(), CHUNK_SIZE, "blake3", attn_desc=HYBRID_DESC
+        )
 
         # lmcache's ``init_logger`` sets ``propagate = False``, so pytest's
         # root-logger ``caplog`` cannot see the records. Attach a local
@@ -190,6 +201,8 @@ class TestConflictingLayoutForwarding:
                 MODEL_NAME,
                 1,
                 make_layout(),
+                CHUNK_SIZE,
+                "blake3",
                 attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1]),
             )
         finally:
@@ -207,8 +220,17 @@ class TestConflictingLayoutForwarding:
         """A rejected forward does not decrement the classifier later."""
         classifier = ObjectGroupClassifier()
         registry = LayoutDescRegistry(classifier)
-        registry.register(MODEL_NAME, 1, make_layout(), attn_desc=HYBRID_DESC)
-        registry.register(MODEL_NAME, 1, make_layout(), attn_desc=AttnWindowDesc([-1]))
+        registry.register(
+            MODEL_NAME, 1, make_layout(), CHUNK_SIZE, "blake3", attn_desc=HYBRID_DESC
+        )
+        registry.register(
+            MODEL_NAME,
+            1,
+            make_layout(),
+            CHUNK_SIZE,
+            "blake3",
+            attn_desc=AttnWindowDesc([-1]),
+        )
 
         registry.unregister(MODEL_NAME, 1)
 
@@ -219,7 +241,9 @@ class TestConflictingLayoutForwarding:
     def test_standalone_registry_still_works(self):
         """A registry built without a classifier keeps its old behavior."""
         registry = LayoutDescRegistry()
-        registry.register(MODEL_NAME, 1, make_layout(), attn_desc=HYBRID_DESC)
+        registry.register(
+            MODEL_NAME, 1, make_layout(), CHUNK_SIZE, "blake3", attn_desc=HYBRID_DESC
+        )
 
         assert registry.find_attn_desc(MODEL_NAME, 1).num_chunks_in_sw == [-1, 4]
 
@@ -242,7 +266,9 @@ class TestStorePolicyValidation:
 
     def test_defer_windowed_without_separate_object_groups_raises(self):
         """The error names both flags so the operator can fix the command."""
-        args = parse_server_args(["--l2-store-policy", "defer_windowed"])
+        args = parse_server_args(
+            ["--l2-store-policy", "defer_windowed", "--no-separate-object-groups"]
+        )
         mp_config = parse_args_to_mp_server_config(args)
         storage_manager_config = parse_args_to_config(args)
 
@@ -252,7 +278,7 @@ class TestStorePolicyValidation:
         message = str(excinfo.value)
         assert "--l2-store-policy" in message
         assert "defer_windowed" in message
-        assert "--separate-object-groups" in message
+        assert "separate-object-groups" in message
 
     def test_defer_windowed_with_separate_object_groups_is_accepted(self):
         """The supported combination passes validation without raising."""
@@ -277,9 +303,11 @@ class TestStorePolicyValidation:
         """The check is wired into start-up: run_cache_server itself raises
         before building anything, so a server cannot come up with
         defer_windowed and no object-group split."""
-        args = parse_server_args(["--l2-store-policy", "defer_windowed"])
+        args = parse_server_args(
+            ["--l2-store-policy", "defer_windowed", "--no-separate-object-groups"]
+        )
 
-        with pytest.raises(ValueError, match="--separate-object-groups"):
+        with pytest.raises(ValueError, match="separate-object-groups"):
             run_cache_server(
                 mp_config=parse_args_to_mp_server_config(args),
                 storage_manager_config=parse_args_to_config(args),

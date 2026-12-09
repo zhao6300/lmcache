@@ -42,7 +42,7 @@ from dataclasses import dataclass
 import enum
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import AttnWindowDesc
 from lmcache.v1.multiprocess.custom_types import SessionEndInfo
 

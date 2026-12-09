@@ -9,10 +9,10 @@ from unittest.mock import MagicMock
 import pytest
 
 # First Party
+from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed.api import DEFAULT_SHARD_REPLICATION_DESC, AttnWindowDesc
 from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
-from lmcache.v1.common.token_codec import pack_token_ids
 
 REPLAY_DESC = AttnWindowDesc(num_chunks_in_sw=[-1, 1], optional_window=(False, True))
 
@@ -48,7 +48,8 @@ def test_lookup_rows_carry_optional_flag():
     ctx = MagicMock()
     session = ctx.session_manager.get_or_create.return_value
     session.take_prefetch_release.return_value = None
-    ctx.chunk_size = 16
+    ctx.default_chunk_size = 16
+    ctx.layout_desc_registry.get_chunk_size.return_value = 16
     ctx.event_bus.has_subscribers.return_value = False
     ctx.layout_desc_registry.find.return_value = MagicMock()
     ctx.layout_desc_registry.find_group_layout_descs.return_value = {
@@ -59,7 +60,9 @@ def test_lookup_rows_carry_optional_flag():
     ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
         DEFAULT_SHARD_REPLICATION_DESC
     )
-    ctx.token_hasher.compute_packed_chunk_hashes.return_value = [b"c0", b"c1"]
+    token_hasher = MagicMock()
+    token_hasher.compute_packed_chunk_hashes.return_value = [b"c0", b"c1"]
+    ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
 
     LookupModule(ctx).lookup(_lookup_key(), tp_size=1)
 

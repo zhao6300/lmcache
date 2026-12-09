@@ -145,9 +145,7 @@ def _build_cases(mode: str, sessions: int, rng: random.Random) -> list["Case"]:
             ]
         elif mode == "varied":
             topic = "".join(rng.choice(string.ascii_lowercase) for _ in range(7))
-            system_template, question = VARIED_TEMPLATES[
-                sid % len(VARIED_TEMPLATES)
-            ]
+            system_template, question = VARIED_TEMPLATES[sid % len(VARIED_TEMPLATES)]
             messages = [
                 {
                     "role": "system",
@@ -303,9 +301,7 @@ def _run_step(
     Cross-session detection is enabled only for ``nonce`` mode, where every
     session owns a distinct expected answer.
     """
-    others = (
-        {case.sid: case.expected for case in cases} if mode == "nonce" else {}
-    )
+    others = {case.sid: case.expected for case in cases} if mode == "nonce" else {}
     payload_base = {
         "model": model,
         "temperature": 0.0,
@@ -336,9 +332,7 @@ def _print_report(
     finish_length = sum(1 for r in results if r.finish_reason == "length")
     mean_elapsed = sum(result.elapsed for result in results) / total
     mean_cached = sum(result.cached_tokens for result in results) / total
-    mean_completion = (
-        sum(result.completion_tokens for result in results) / total
-    )
+    mean_completion = sum(result.completion_tokens for result in results) / total
     print(
         f"mode={mode:<8} conc={concurrency:>3}  ok={counts['ok']}/{total}  "
         f"empty={counts['empty']}  other={counts['other']}  "
@@ -449,9 +443,7 @@ def main() -> int:
                 args.timeout,
             )
             _print_report(args.mode, concurrency, results, args.max_samples)
-            any_bad = any_bad or any(
-                result.category != "ok" for result in results
-            )
+            any_bad = any_bad or any(result.category != "ok" for result in results)
             for result in results:
                 recorded.append(
                     {
