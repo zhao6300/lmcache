@@ -267,11 +267,11 @@ class LayoutDescRegistry:
     dropped instead of propagated: the model keeps the layout it was first
     registered with, or classifies as ``UNKNOWN``, and ``defer_windowed``
     falls back to writing everything through — the safe direction. The
-    forwarded registrations are counted in ``self._classifier_refs`` so that
-    a rejected one is not unregistered later.
+    accepted registrations are tracked in ``self._classified`` so that a
+    rejected one is not unregistered later.
 
     Thread safety: ``self._lock`` guards ``self._registry`` and
-    ``self._classifier_refs`` and is never held while calling into the
+    ``self._classified`` and is never held while calling into the
     classifier (which takes its own lock), so the two locks are never nested.
 
     Args:
@@ -286,9 +286,9 @@ class LayoutDescRegistry:
     ) -> None:
         # Key: (model_name, world_size) -> layout descriptor entry
         self._registry: dict[tuple[str, int], _LayoutDescEntry] = {}
-        # Key: model_name -> registrations the classifier accepted, so that
-        # only those are unregistered again.
-        self._classifier_refs: dict[str, int] = {}
+        # ids of the active registrations the classifier accepted, so that
+        # only those are unregistered from it again.
+        self._classified: set[int] = set()
         self._lock = threading.Lock()
         self._object_group_classifier = (
             object_group_classifier
@@ -419,7 +419,7 @@ class LayoutDescRegistry:
                     entry.token_hasher,
                 )
         # Outside the lock: the classifier takes its own lock.
-        self._forward_registration(model_name, attn_desc)
+        self._forward_registration(model_name, registration)
 
     def unregister(
         self, model_name: str, world_size: int, worker_id: int | None = None
@@ -446,6 +446,7 @@ class LayoutDescRegistry:
             ]
             if not matches:
                 return
+            removed = registrations[matches[-1]]
             remaining = registrations[: matches[-1]] + registrations[matches[-1] + 1 :]
             if not remaining:
                 self._registry.pop(key)
@@ -454,18 +455,17 @@ class LayoutDescRegistry:
                     remaining, entry.chunk_size, entry.token_hasher
                 )
 
-            classifier_refs = self._classifier_refs.get(model_name, 0)
-            if classifier_refs <= 1:
-                self._classifier_refs.pop(model_name, None)
-            else:
-                self._classifier_refs[model_name] = classifier_refs - 1
+            classified = id(removed) in self._classified
+            self._classified.discard(id(removed))
 
-        # Mirror the drop in the classifier, which reference counts per model
-        # name across world sizes.
-        if classifier_refs > 0:
-            self._object_group_classifier.unregister(model_name)
+        # Mirror the drop in the classifier, which keys on the model name
+        # across world sizes.
+        if classified:
+            self._object_group_classifier.unregister(model_name, removed.attn_desc)
 
-    def _forward_registration(self, model_name: str, attn_desc: AttnWindowDesc) -> None:
+    def _forward_registration(
+        self, model_name: str, registration: _Registration
+    ) -> None:
         """Push one attention layout into the object-group classifier.
 
         A layout the classifier refuses (another layout is already registered
@@ -476,8 +476,9 @@ class LayoutDescRegistry:
 
         Args:
             model_name: The model name.
-            attn_desc: The attention-window descriptor to forward.
+            registration: The registration whose descriptor to forward.
         """
+        attn_desc = registration.attn_desc
         try:
             self._object_group_classifier.register(model_name, attn_desc)
         except ValueError:
@@ -492,9 +493,16 @@ class LayoutDescRegistry:
             return
 
         with self._lock:
-            self._classifier_refs[model_name] = (
-                self._classifier_refs.get(model_name, 0) + 1
+            active = any(
+                registration is r
+                for entry in self._registry.values()
+                for r in entry.registrations
             )
+            if active:
+                self._classified.add(id(registration))
+        if not active:
+            # Unregistered while being forwarded; undo the forward.
+            self._object_group_classifier.unregister(model_name, attn_desc)
 
     def find(self, model_name: str, world_size: int) -> MemoryLayoutDesc | None:
         """Look up a layout descriptor by (model_name, world_size).

@@ -20,7 +20,6 @@ which receives the classifier owned by the ``StorageManager``.
 """
 
 # Standard
-from dataclasses import dataclass
 import enum
 import threading
 
@@ -52,12 +51,10 @@ class ObjectGroupClass(enum.Enum):
     """No attention layout is known for this key."""
 
 
-@dataclass
-class _ClassifierEntry:
-    """A registered attention layout and its active registration count."""
-
-    attn_desc: AttnWindowDesc
-    ref_count: int
+def _shared_groups_agree(a: AttnWindowDesc, b: AttnWindowDesc) -> bool:
+    """Whether two layouts give every object group they both have one window."""
+    n = min(a.num_object_groups, b.num_object_groups)
+    return a.num_chunks_in_sw[:n] == b.num_chunks_in_sw[:n]
 
 
 class ObjectGroupClassifier:
@@ -68,11 +65,14 @@ class ObjectGroupClassifier:
     parallelism. ``AttnWindowDesc.world_size`` is therefore ignored when
     descriptors are compared.
 
-    Several workers of the same model register the same layout, so entries are
-    reference counted the way
-    :class:`lmcache.v1.multiprocess.engine_context.LayoutDescRegistry` counts
-    layout descriptors: the entry survives until the last registration is
-    dropped.
+    A model's registrations may hold different numbers of object groups: a
+    pipeline stage registers only the groups of its own layers, and the same
+    model served with an MTP drafter has one more. A group id means the same
+    KV in every registration that has it, so registrations are compatible when
+    they agree on the groups they share, and keys are classified by the
+    registration with the most groups (the latest among ties) -- the rule
+    :class:`lmcache.v1.multiprocess.engine_context.LayoutDescRegistry` uses.
+    The model is forgotten when its last registration is dropped.
 
     Thread safety: every public method takes ``self._lock`` for the whole of
     its body; no lock is held across a call into another component, and no
@@ -81,14 +81,12 @@ class ObjectGroupClassifier:
     """
 
     def __init__(self) -> None:
-        self._registry: dict[str, _ClassifierEntry] = {}
+        # model_name -> its active registrations, oldest first.
+        self._registry: dict[str, list[AttnWindowDesc]] = {}
         self._lock = threading.Lock()
 
     def register(self, model_name: str, attn_desc: AttnWindowDesc) -> None:
         """Register the attention layout of a model.
-
-        Re-registering the same model with a compatible descriptor increments
-        the registration count and keeps the newest descriptor.
 
         Args:
             model_name: Name of the model, as it appears in
@@ -99,49 +97,43 @@ class ObjectGroupClassifier:
                 affect classification.
 
         Raises:
-            ValueError: If the model is already registered with a different
-                ``num_chunks_in_sw``. One server cannot serve two incompatible
-                attention layouts under a single model name.
+            ValueError: If an active registration of the model gives an
+                object group both have a different window. One server cannot
+                serve two incompatible attention layouts under a single model
+                name.
         """
         with self._lock:
-            entry = self._registry.get(model_name)
-            if entry is None:
-                self._registry[model_name] = _ClassifierEntry(
-                    attn_desc=attn_desc, ref_count=1
-                )
-                return
+            registrations = self._registry.setdefault(model_name, [])
+            for registered in registrations:
+                if not _shared_groups_agree(registered, attn_desc):
+                    raise ValueError(
+                        f"Model {model_name!r} is already registered with "
+                        f"attention windows {registered.num_chunks_in_sw}; "
+                        f"cannot re-register it with "
+                        f"{attn_desc.num_chunks_in_sw}. One model name must "
+                        f"map to one attention layout."
+                    )
+            registrations.append(attn_desc)
 
-            if entry.attn_desc.num_chunks_in_sw != attn_desc.num_chunks_in_sw:
-                raise ValueError(
-                    f"Model {model_name!r} is already registered with "
-                    f"attention windows {entry.attn_desc.num_chunks_in_sw}; "
-                    f"cannot re-register it with "
-                    f"{attn_desc.num_chunks_in_sw}. One model name must map "
-                    f"to one attention layout."
-                )
-
-            entry.attn_desc = attn_desc
-            entry.ref_count += 1
-
-    def unregister(self, model_name: str) -> None:
+    def unregister(self, model_name: str, attn_desc: AttnWindowDesc) -> None:
         """Drop one registration of a model's attention layout.
 
-        The layout is forgotten only when the last active registration is
-        dropped. Unregistering a model that is not registered is a no-op.
+        Removes the latest registration with ``attn_desc``'s windows. The
+        model is forgotten when its last registration is dropped. Dropping a
+        layout that is not registered is a no-op.
 
         Args:
             model_name: Name of the model to unregister.
+            attn_desc: The descriptor the registration was made with.
         """
         with self._lock:
-            entry = self._registry.get(model_name)
-            if entry is None:
-                return
-
-            if entry.ref_count <= 1:
-                self._registry.pop(model_name)
-                return
-
-            entry.ref_count -= 1
+            registrations = self._registry.get(model_name, [])
+            for i in range(len(registrations) - 1, -1, -1):
+                if registrations[i].num_chunks_in_sw == attn_desc.num_chunks_in_sw:
+                    del registrations[i]
+                    break
+            if not registrations:
+                self._registry.pop(model_name, None)
 
     def classify(self, key: ObjectKey) -> ObjectGroupClass:
         """Classify the object group a key belongs to.
@@ -157,11 +149,11 @@ class ObjectGroupClassifier:
             :attr:`ObjectGroupClass.UNKNOWN`.
         """
         with self._lock:
-            entry = self._registry.get(key.model_name)
-            if entry is None:
+            registrations = self._registry.get(key.model_name)
+            if not registrations:
                 return ObjectGroupClass.UNKNOWN
 
-            attn_desc = entry.attn_desc
+            attn_desc = max(reversed(registrations), key=lambda d: d.num_object_groups)
             if not 0 <= key.object_group_id < attn_desc.num_object_groups:
                 return ObjectGroupClass.UNKNOWN
 

@@ -109,7 +109,7 @@ class TestRegistrationLifetime:
         """After the only registration is dropped, keys classify as unknown."""
         classifier = ObjectGroupClassifier()
         classifier.register("test_model", HYBRID_DESC)
-        classifier.unregister("test_model")
+        classifier.unregister("test_model", HYBRID_DESC)
 
         assert classifier.classify(make_object_key(1)) is ObjectGroupClass.UNKNOWN
 
@@ -119,10 +119,10 @@ class TestRegistrationLifetime:
         classifier.register("test_model", HYBRID_DESC)
         classifier.register("test_model", HYBRID_DESC)
 
-        classifier.unregister("test_model")
+        classifier.unregister("test_model", HYBRID_DESC)
         assert classifier.classify(make_object_key(1)) is ObjectGroupClass.WINDOWED
 
-        classifier.unregister("test_model")
+        classifier.unregister("test_model", HYBRID_DESC)
         assert classifier.classify(make_object_key(1)) is ObjectGroupClass.UNKNOWN
 
     def test_unregister_unknown_model_is_noop(self):
@@ -130,7 +130,7 @@ class TestRegistrationLifetime:
         classifier = ObjectGroupClassifier()
         classifier.register("test_model", HYBRID_DESC)
 
-        classifier.unregister("never_registered")
+        classifier.unregister("never_registered", HYBRID_DESC)
 
         assert classifier.classify(make_object_key(0)) is ObjectGroupClass.WHOLE_PREFIX
 
@@ -138,7 +138,7 @@ class TestRegistrationLifetime:
         """A model can be registered again with a new layout once dropped."""
         classifier = ObjectGroupClassifier()
         classifier.register("test_model", HYBRID_DESC)
-        classifier.unregister("test_model")
+        classifier.unregister("test_model", HYBRID_DESC)
         classifier.register("test_model", AttnWindowDesc(num_chunks_in_sw=[2]))
 
         assert classifier.classify(make_object_key(0)) is ObjectGroupClass.WINDOWED
@@ -161,10 +161,10 @@ class TestConflictingRegistration:
         classifier.register("test_model", HYBRID_DESC)
 
         with pytest.raises(ValueError):
-            classifier.register("test_model", AttnWindowDesc(num_chunks_in_sw=[-1]))
+            classifier.register("test_model", AttnWindowDesc(num_chunks_in_sw=[2]))
 
         assert classifier.classify(make_object_key(1)) is ObjectGroupClass.WINDOWED
-        classifier.unregister("test_model")
+        classifier.unregister("test_model", HYBRID_DESC)
         assert classifier.classify(make_object_key(1)) is ObjectGroupClass.UNKNOWN
 
     def test_same_windows_different_world_size_accepted(self):
@@ -185,3 +185,49 @@ class TestConflictingRegistration:
         )
 
         assert classifier.classify(make_object_key(1)) is ObjectGroupClass.WINDOWED
+
+
+class TestExtendedLayouts:
+    """Layouts that agree on the object groups they share.
+
+    A pipeline stage registers only its own object groups, and the same model
+    served with an MTP drafter has one more; a group id means the same KV in
+    every layout that has it.
+    """
+
+    SHORT = AttnWindowDesc(num_chunks_in_sw=[1, -1])
+    LONG = AttnWindowDesc(num_chunks_in_sw=[1, -1, 1])
+
+    @pytest.mark.parametrize("order", ["short-first", "long-first"])
+    def test_an_extended_layout_is_accepted_and_classifies_every_group(self, order):
+        classifier = ObjectGroupClassifier()
+        first, second = (
+            (self.SHORT, self.LONG)
+            if order == "short-first"
+            else (self.LONG, self.SHORT)
+        )
+        classifier.register("test_model", first)
+        classifier.register("test_model", second)
+
+        assert [classifier.classify(make_object_key(group)) for group in range(3)] == [
+            ObjectGroupClass.WINDOWED,
+            ObjectGroupClass.WHOLE_PREFIX,
+            ObjectGroupClass.WINDOWED,
+        ]
+
+    def test_dropping_the_extended_layout_leaves_the_shorter_one(self):
+        classifier = ObjectGroupClassifier()
+        classifier.register("test_model", self.SHORT)
+        classifier.register("test_model", self.LONG)
+
+        classifier.unregister("test_model", self.LONG)
+
+        assert classifier.classify(make_object_key(0)) is ObjectGroupClass.WINDOWED
+        assert classifier.classify(make_object_key(2)) is ObjectGroupClass.UNKNOWN
+
+    def test_a_shared_group_with_another_window_is_rejected(self):
+        classifier = ObjectGroupClassifier()
+        classifier.register("test_model", self.SHORT)
+
+        with pytest.raises(ValueError, match="already registered"):
+            classifier.register("test_model", AttnWindowDesc([4, -1, 1]))

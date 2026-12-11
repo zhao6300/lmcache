@@ -203,16 +203,14 @@ class TestConflictingLayoutForwarding:
                 make_layout(),
                 CHUNK_SIZE,
                 "blake3",
-                attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1]),
+                attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1, 8]),
             )
         finally:
             context_logger.removeHandler(handler)
 
         assert any(MODEL_NAME in r.getMessage() for r in records)
-        # The registry keeps the registration with the most object groups (a
-        # pipeline stage registers only its own), so the two-group descriptor
-        # still wins over the single-group re-registration...
-        assert registry.find_attn_desc(MODEL_NAME, 1).num_chunks_in_sw == [-1, 4]
+        # The registry takes the latest of equally long registrations...
+        assert registry.find_attn_desc(MODEL_NAME, 1).num_chunks_in_sw == [-1, 8]
         # ...while the classifier kept the first one.
         assert classifier.classify(make_object_key(1)) is ObjectGroupClass.WINDOWED
 
@@ -229,13 +227,15 @@ class TestConflictingLayoutForwarding:
             make_layout(),
             CHUNK_SIZE,
             "blake3",
-            attn_desc=AttnWindowDesc([-1]),
+            attn_desc=AttnWindowDesc([-1, 8]),
         )
 
+        # The latest registration, the rejected one, goes first: the
+        # classifier never had it, so it keeps the accepted layout.
         registry.unregister(MODEL_NAME, 1)
+        assert classifier.classify(make_object_key(1)) is ObjectGroupClass.WINDOWED
 
-        # Only one registration ever reached the classifier, so the first
-        # unregistration is also the last one.
+        registry.unregister(MODEL_NAME, 1)
         assert classifier.classify(make_object_key(1)) is ObjectGroupClass.UNKNOWN
 
     def test_standalone_registry_still_works(self):
@@ -315,3 +315,37 @@ class TestStorePolicyValidation:
                 return_engine=True,
                 start_prometheus_http_server=False,
             )
+
+
+class TestStageLayoutForwarding:
+    """Pipeline stages (or an added drafter) register extended layouts."""
+
+    def test_extended_stage_layout_reaches_the_classifier(self):
+        classifier = ObjectGroupClassifier()
+        registry = LayoutDescRegistry(classifier)
+        registry.register(
+            MODEL_NAME,
+            2,
+            make_layout(),
+            CHUNK_SIZE,
+            "blake3",
+            attn_desc=AttnWindowDesc([1, -1]),
+            worker_id=0,
+        )
+        registry.register(
+            MODEL_NAME,
+            2,
+            make_layout(),
+            CHUNK_SIZE,
+            "blake3",
+            attn_desc=AttnWindowDesc([1, -1, 1]),
+            worker_id=1,
+        )
+        assert classifier.classify(make_object_key(2)) is ObjectGroupClass.WINDOWED
+
+        registry.unregister(MODEL_NAME, 2, worker_id=1)
+        assert classifier.classify(make_object_key(2)) is ObjectGroupClass.UNKNOWN
+        assert classifier.classify(make_object_key(1)) is ObjectGroupClass.WHOLE_PREFIX
+
+        registry.unregister(MODEL_NAME, 2, worker_id=0)
+        assert classifier.classify(make_object_key(1)) is ObjectGroupClass.UNKNOWN
