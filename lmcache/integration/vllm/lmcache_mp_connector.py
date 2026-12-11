@@ -4,6 +4,7 @@
 from collections.abc import Callable, Iterable
 from functools import partial
 from typing import TYPE_CHECKING, Any
+import hashlib
 import math
 import sys
 import time
@@ -67,6 +68,7 @@ from lmcache.integration.vllm.kv_cache_group_edits import (
 from lmcache.integration.vllm.kv_cache_groups import (
     create_engine_group_infos_from_vllm,
     get_group_prefix_replay_tokens,
+    group_layer_specs,
     group_specs,
     is_align_mode_mamba_group,
     is_per_request_state_group,
@@ -192,6 +194,39 @@ def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
     if ssm_dtype not in (None, "", "auto"):
         parts.append(f"ssm:{kv_dtype_tag_code(ssm_dtype)}")
     return "|".join(parts)
+
+
+# Request-config key whose value becomes ``ObjectKeyIdentity.tags["kv_layout"]``.
+_KV_LAYOUT_TAG_KEY = "lmcache.tag.kv_layout"
+
+
+def _kv_layout_tag(kv_cache_config: "KVCacheConfig | None") -> str:
+    """Return a short signature of the KV cache layout this engine writes.
+
+    A stored object is a byte copy of each layer's blocks, so it is only
+    valid for an engine with the same groups, layers and per-layer page
+    geometry. Keys do not otherwise depend on it: the same model restarted
+    with an MTP drafter (one more full-attention layer) reads the objects of
+    the run without it, and the copy runs past their end. The signature
+    lists, per KV cache group in order, every layer's spec class, block size
+    and page size; layer names and the block count are left out, so it is
+    stable across restarts of the same configuration.
+
+    Args:
+        kv_cache_config: The scheduler's KV cache config, or ``None``.
+
+    Returns:
+        16 hex digits, or ``""`` when there is no config.
+    """
+    if kv_cache_config is None:
+        return ""
+    groups = []
+    for group in kv_cache_config.kv_cache_groups:
+        layers = []
+        for spec in group_layer_specs(group).values():
+            layers.append((type(spec).__name__, spec.block_size, spec.page_size_bytes))
+        groups.append(layers)
+    return hashlib.sha256(repr(groups).encode()).hexdigest()[:16]
 
 
 _MAX_LCM_EXPANSION_FACTOR = 4
@@ -902,6 +937,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # revision, so unpinned engines keep their existing cache namespace.
         self._revision_tag = _revision_cache_token(vllm_config) or ""
         self._kv_dtype_tag = _kv_dtype_tag(vllm_config)
+        self._kv_layout_tag = _kv_layout_tag(kv_cache_config)
 
         self._can_store = vllm_config.kv_transfer_config.is_kv_producer
         self._save_decode_cache = vllm_config.kv_transfer_config.get_from_extra_config(
@@ -2570,6 +2606,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             new_tracker = LMCacheMPRequestTracker(request)
             self._apply_revision_tag(new_tracker)
             self._apply_kv_dtype_tag(new_tracker)
+            self._apply_kv_layout_tag(new_tracker)
             self.request_trackers[request_id] = new_tracker
         return self.request_trackers[request_id]
 
@@ -2620,6 +2657,29 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 dtype_tag,
             )
         configs[_KV_DTYPE_TAG_KEY] = dtype_tag
+        tracker.request_configs = configs
+
+    def _apply_kv_layout_tag(self, tracker: LMCacheMPRequestTracker) -> None:
+        """Send the engine's KV layout signature as an ``lmcache.tag.kv_layout``
+        tag (see :func:`_kv_layout_tag`).
+
+        The engine value wins over a caller-supplied one, so a request cannot
+        read or write objects of a layout the engine does not have.
+        """
+        layout_tag = getattr(self, "_kv_layout_tag", "")
+        if not layout_tag:
+            return
+        configs = dict(getattr(tracker, "request_configs", None) or {})
+        configured = configs.get(_KV_LAYOUT_TAG_KEY)
+        if configured is not None and configured != layout_tag:
+            logger.warning(
+                "Request %s sets %s=%r, overriding it with the engine KV layout %r",
+                tracker.request_id,
+                _KV_LAYOUT_TAG_KEY,
+                configured,
+                layout_tag,
+            )
+        configs[_KV_LAYOUT_TAG_KEY] = layout_tag
         tracker.request_configs = configs
 
     def _cleanup_request_tracker(self, request_id: str) -> None:
