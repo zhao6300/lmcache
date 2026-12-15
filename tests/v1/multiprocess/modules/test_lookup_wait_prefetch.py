@@ -17,6 +17,7 @@ import pytest
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import AttnWindowDesc, PrefetchHandle, PrefetchResult
 from lmcache.v1.multiprocess.modules.lookup import LookupModule, _PrefetchJob
 
@@ -67,12 +68,13 @@ def test_wait_prefetch_status_returns_count_and_consumes_job():
     )
     ctx = _make_ctx(wait_result=True, found=found)
     module = _make_module(ctx)
+    token_hasher = TokenHasher(chunk_size=ctx.default_chunk_size)
     module._prefetch_jobs["req"] = _PrefetchJob(
         handle=handle,
         row_windows=(-1,) * world_size,
         request_id="req",
         requested_tokens=512,
-        chunk_size=256,
+        token_hasher=token_hasher,
     )
 
     assert module.wait_prefetch_status("req", timeout=1.0) == 4 * ctx.default_chunk_size
@@ -82,7 +84,7 @@ def test_wait_prefetch_status_returns_count_and_consumes_job():
     assert "req" not in module._prefetch_jobs
     # The hit length is recorded on the session so free_lookup_locks can
     # later reconstruct which keys the prefetch read-locked.
-    ctx.session_manager.get_or_create.assert_called_once_with("req")
+    ctx.session_manager.get_or_create.assert_called_once_with("req", token_hasher)
     session = ctx.session_manager.get_or_create.return_value
     session.record_prefetch_result.assert_called_once_with(4, (0,), {})
 
@@ -95,7 +97,7 @@ def test_wait_prefetch_status_timeout_returns_none_and_keeps_job():
         row_windows=(-1,),
         request_id="req",
         requested_tokens=0,
-        chunk_size=256,
+        token_hasher=TokenHasher(chunk_size=ctx.default_chunk_size),
     )
     module._prefetch_jobs["req"] = job
 
@@ -131,7 +133,7 @@ def test_optional_window_locked_only_when_present(window_present, locked_gids):
         row_optional_window=(False, True),
         request_id="req",
         requested_tokens=num_chunks * 256,
-        chunk_size=256,
+        token_hasher=TokenHasher(256),
         num_object_groups=2,
         attn_desc=AttnWindowDesc(
             num_chunks_in_sw=[-1, 1], optional_window=(False, True)

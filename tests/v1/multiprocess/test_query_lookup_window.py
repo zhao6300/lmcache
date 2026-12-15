@@ -49,20 +49,15 @@ def test_lookup_rows_carry_optional_flag():
     session = ctx.session_manager.get_or_create.return_value
     session.take_prefetch_release.return_value = None
     ctx.default_chunk_size = 16
-    ctx.layout_desc_registry.get_chunk_size.return_value = 16
+    ctx.default_token_hasher = MagicMock(chunk_size=16)
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.layout_desc_registry.find.return_value = MagicMock()
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {
-        0: MagicMock(),
-        1: MagicMock(),
-    }
-    ctx.layout_desc_registry.find_attn_desc.return_value = REPLAY_DESC
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
-    token_hasher = MagicMock()
+    registration = ctx.layout_desc_registry.get_registration.return_value
+    registration.attn_desc = REPLAY_DESC
+    registration.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+    registration.group_layout_descs = {0: MagicMock(), 1: MagicMock()}
+    token_hasher = MagicMock(chunk_size=16)
     token_hasher.compute_packed_chunk_hashes.return_value = [b"c0", b"c1"]
-    ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
+    registration.token_hasher = token_hasher
 
     LookupModule(ctx).lookup(_lookup_key(), tp_size=1)
 

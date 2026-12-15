@@ -7,7 +7,7 @@ in the multiprocess cache server.
 # Standard
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Optional, overload
+from typing import TYPE_CHECKING, Any, Optional, overload
 import threading
 import time
 
@@ -24,6 +24,10 @@ from lmcache.v1.common.periodic_thread import (
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import ObjectKey
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.multiprocess.engine_context import LayoutDescEntry
 
 logger = init_logger(__name__)
 
@@ -73,6 +77,7 @@ class Session:
     # a window, since nothing past it exists to copy.
     resolved_end: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    lookup_layout: "LayoutDescEntry | None" = None
 
     def set_tokens(self, packed_token_ids: bytes) -> None:
         """Update the token sequence (idempotent, replaces not extends).
@@ -257,7 +262,9 @@ class Session:
             self.chunk_hashes.append(h)
             self.num_chunks_processed += 1
 
-    def begin_lookup(self, key: IPCCacheServerKey) -> None:
+    def begin_lookup(
+        self, key: IPCCacheServerKey, layout: "LayoutDescEntry | None" = None
+    ) -> None:
         """Record a new lookup and reset the previous lookup's result.
 
         The previous lookup's lock model stays in ``replaced_locked_gids``
@@ -270,6 +277,7 @@ class Session:
                 )
             self.lookup_ipc_key = key
             self.lookup_end = key.end
+            self.lookup_layout = layout
             self.prefetch_hit_chunks = -1
             self.prefetch_locked_gids = ()
             self._prefetch_owners.clear()

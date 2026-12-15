@@ -383,6 +383,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     group_layouts: list[GroupLayout] = []
     worker_id: int | None = None
     worker_set_id: str | None = None
+    engine_id: str | None = None
 
 
 @dataclass
