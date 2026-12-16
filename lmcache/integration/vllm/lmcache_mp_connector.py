@@ -75,6 +75,8 @@ from lmcache.integration.vllm.kv_cache_groups import (
     is_scratch_group,
     is_transferable_group,
     is_windowed_group,
+    model_has_mamba_layers,
+    model_kv_cache_groups,
     tokens_per_group_block,
     vllm_mamba_cache_mode,
 )
@@ -417,9 +419,7 @@ def _iter_group_specs(
 ) -> Iterable[tuple[Any, Any]]:
     """Yield each transferable group with its leaf KV cache specs, without
     depending on a vLLM helper API."""
-    if kv_cache_config is None:
-        return
-    for group in kv_cache_config.kv_cache_groups:
+    for group in model_kv_cache_groups(kv_cache_config):
         if not is_transferable_group(group):
             continue
         for spec in group_specs(group):
@@ -621,10 +621,9 @@ def get_resolved_attention_block_sizes(
         The resolved attention block sizes. Falls back to vLLM's cache block
         size when group metadata is unavailable.
     """
-    groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else ()
     block_sizes = {
         spec.block_size
-        for group in groups
+        for group in model_kv_cache_groups(kv_cache_config)
         if is_transferable_group(group)
         and not is_scratch_group(group, store_replay_windows=store_replay_windows)
         for spec in group_specs(group)
@@ -887,6 +886,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         # Fail fast, before the server handshake below.
         kv_cache_config = getattr(self, "_kv_cache_config", None)
+        model_groups = model_kv_cache_groups(kv_cache_config)
         validate_mamba_step_alignment(vllm_config, kv_cache_config)
         validate_kv_cache_groups(kv_cache_config)
         # Flat block errors cannot describe multi-group failures on new vLLM.
@@ -923,8 +923,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             else ()
         )
         # Windowed groups need a full-prompt hit reported as P - 1.
-        self._full_hit_holds_back_last_token = kv_cache_config is not None and any(
-            is_windowed_group(group) for group in kv_cache_config.kv_cache_groups
+        self._full_hit_holds_back_last_token = any(
+            is_windowed_group(group) for group in model_groups
         )
         mamba_cache_mode = vllm_mamba_cache_mode(vllm_config, kv_cache_config)
         self._reserve_last_token_for_lookup = mamba_cache_mode in ("align", "all")
@@ -958,9 +958,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if (
             self._save_unfull_chunk
             and self._num_speculative_tokens > 0
-            and kv_cache_config is not None
-            and kv_cache_config.has_mamba_layers
-            and vllm_mamba_cache_mode(vllm_config, kv_cache_config) != "align"
+            and mamba_cache_mode != "align"
+            and model_has_mamba_layers(kv_cache_config)
         ):
             # Draft tokens are written past the prompt end, so attention rows
             # and align-mode boundary-state snapshots of an unfull chunk stay
@@ -975,12 +974,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._per_request_state_groups: tuple[int, ...] = (
             tuple(
                 engine_group_idx
-                for engine_group_idx, group in enumerate(
-                    kv_cache_config.kv_cache_groups
-                )
+                for engine_group_idx, group in enumerate(model_groups)
                 if is_per_request_state_group(group)
             )
-            if self._save_unfull_chunk and kv_cache_config is not None
+            if self._save_unfull_chunk
             else ()
         )
         if self._per_request_state_groups and self._num_speculative_tokens > 0:
@@ -1246,17 +1243,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._hit_alignment_tokens = math.lcm(*cached_spans)
         # Align-mode Mamba groups: their state at an unfull chunk's boundary
         # comes from vLLM's boundary-state offloads, not the block table.
-        self._boundary_state_groups = (
-            [
-                engine_group_idx
-                for engine_group_idx, group in enumerate(
-                    kv_cache_config.kv_cache_groups
-                )
-                if is_align_mode_mamba_group(group)
-            ]
-            if kv_cache_config is not None
-            else []
-        )
+        self._boundary_state_groups = [
+            engine_group_idx
+            for engine_group_idx, group in enumerate(model_groups)
+            if is_align_mode_mamba_group(group)
+        ]
         # Grid of unfull-chunk boundaries: boundary-state offloads lie on vLLM's
         # prefix-cache hash grid; otherwise prefix-cache hits land on the
         # scheduler block.

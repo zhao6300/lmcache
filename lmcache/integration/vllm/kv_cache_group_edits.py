@@ -64,6 +64,8 @@ from lmcache.integration.vllm.kv_cache_groups import (
     group_specs,
     is_per_request_state_spec,
     is_transferable_group,
+    model_has_mamba_layers,
+    model_kv_cache_groups,
 )
 from lmcache.v1.common.kv_format.contiguity import (
     attempt_permute_to_contiguous_view,
@@ -204,7 +206,7 @@ def validate_kv_cache_groups(kv_cache_config: KVCacheConfig | None) -> None:
     if kv_cache_config is None:
         return
     unsupported: list[str] = []
-    for group_idx, group in enumerate(kv_cache_config.kv_cache_groups):
+    for group_idx, group in enumerate(model_kv_cache_groups(kv_cache_config)):
         if not is_transferable_group(group):
             continue
         for spec in group_specs(group):
@@ -1286,7 +1288,7 @@ def apply_kv_cache_group_edits(
     if kv_cache_config is None:
         return dict(kv_caches)
     edits: tuple[KVCacheGroupEdit, ...] = (
-        _EDITS if kv_cache_config.has_mamba_layers else ()
+        _EDITS if model_has_mamba_layers(kv_cache_config) else ()
     )
     if include_per_request_state:
         edits = (_PER_REQUEST_STATE_EDIT, *edits)
