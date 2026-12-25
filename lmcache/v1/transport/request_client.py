@@ -14,6 +14,7 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     KVEventBatch,
     KVEventProfile,
+    PrefetchStatus,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
     RegisterEngineDrivenContextPayload,
@@ -92,6 +93,7 @@ class RequestClient(Protocol):
         layout_hints: LayoutHints,
         engine_group_infos: list[EngineGroupInfo],
         chunk_size: int | None = None,
+        engine_id: str | None = None,
     ) -> MessagingFuture[None]: ...
 
     @rpc_method
@@ -117,7 +119,10 @@ class RequestClient(Protocol):
 
     @rpc_method
     def get_q_ring(
-        self, model_name: str, world_size: int
+        self,
+        model_name: str,
+        world_size: int,
+        engine_id: str | None = None,
     ) -> MessagingFuture[list[QRingInfo]]: ...
 
     @rpc_method
@@ -165,7 +170,9 @@ class RequestClient(Protocol):
     ) -> MessagingFuture[None]: ...
 
     @rpc_method
-    def query_prefetch_status(self, request_id: str) -> MessagingFuture[int | None]: ...
+    def query_prefetch_status(self, request_id: str) -> MessagingFuture[PrefetchStatus]:
+        """Poll restorable token coverage and optional advisory FULL coverage."""
+        ...
 
     @rpc_method
     def wait_prefetch_status(
@@ -304,7 +311,7 @@ class RequestClient(Protocol):
 
     @rpc_method
     def cb_unified_lookup(
-        self, key: IPCCacheServerKey, tp_size: int
+        self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
     ) -> MessagingFuture[CBUnifiedLookupResult | None]: ...
 
     @rpc_method

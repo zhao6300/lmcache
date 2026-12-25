@@ -83,6 +83,8 @@ class RegistrationMixin:
                 group uses cache 0.
             group_rot: Per-engine-group rotation window ``(offset_elems,
                 width_elems)``, or ``None`` per entry to skip that group.
+                A packed uint8 record (``fp8_ds_mla``) adds its rope dims'
+                at::ScalarType; offset and width then count its elements.
                 Empty/omitted = legacy inference (rotate ``head_size`` dims at
                 offset 0). MLA models must declare this: a single-plane MLA
                 row is indistinguishable from a key-only cache to the legacy
@@ -142,14 +144,17 @@ class RegistrationMixin:
                 # None (direct call) / [] (wire encoding): skip this group.
                 norm_rot.append(None)
                 continue
+            # A packed record's rope dims trail its content: offset > 0.
+            viewed = len(rot_entry) == 3
             if (
                 len(rot_entry) not in (2, 3)
-                or int(rot_entry[0]) < 0
+                or int(rot_entry[0]) < (1 if viewed else 0)
                 or int(rot_entry[1]) <= 0
             ):
                 raise ValueError(
                     f"group_rot[{eg_idx}] = {rot_entry!r}: expected "
-                    "(offset >= 0, width > 0[, view_at_scalar]) or None."
+                    "(offset >= 0, width > 0), (offset > 0, width > 0, view_at_scalar) "
+                    "or None."
                 )
             if len(rot_entry) == 3:
                 if int(rot_entry[2]) not in _AT_SCALAR_ITEMSIZE:

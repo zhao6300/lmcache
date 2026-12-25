@@ -406,6 +406,7 @@ class TransferContext(ABC):
         mq_timeout: float,
         layout_hints: LayoutHints | None = None,
         engine_group_infos: Sequence[EngineGroupInfo] = (),
+        engine_id: str | None = None,
     ) -> None:
         """Register the paged Q ring with the server under the same worker
         instance ID but different model_name (model_name##query).
@@ -418,6 +419,7 @@ class TransferContext(ABC):
             mq_timeout: Timeout in seconds for synchronous request wait.
             layout_hints: Optional inference-engine-provided layout hints.
             engine_group_infos: LMCache-owned engine KV cache group metadata.
+            engine_id: Registration ID shared with this worker's KV cache.
 
         Raises:
             NotImplementedError: If the concrete transport does not support the
@@ -711,6 +713,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         mq_timeout: float,
         layout_hints: LayoutHints | None = None,
         engine_group_infos: Sequence[EngineGroupInfo] = (),
+        engine_id: str | None = None,
     ) -> None:
         wrappers = wrap_kv_caches(q_caches)
         with kv_wrapper_fds_delivered(wrappers, self._fd_channel_path, mq_timeout):
@@ -723,6 +726,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                 layout_hints or {},
                 list(engine_group_infos),
                 self._chunk_size,
+                engine_id,
             )
             future.result(timeout=mq_timeout)
 

@@ -14,15 +14,17 @@ from abc import ABC, abstractmethod
 import torch
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.system_detection import NumaTopology, get_numa_topology
-from lmcache.v1.distributed.api import ObjectKey, is_unfull_chunk
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey, is_unfull_chunk
 from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 
 logger = init_logger(__name__)
 
 
+@frozen_interface
 class WritePolicy(ABC):
     """
     Abstract interface for L1 write placement.
@@ -36,7 +38,7 @@ class WritePolicy(ABC):
         self,
         keys: list[ObjectKey],
         l1_managers: list[L1ManagerInterface],
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         """
         Decide which L1 manager reserves each key.
 
@@ -56,7 +58,7 @@ class WritePolicy(ABC):
         keys: list[ObjectKey],
         l1_managers: list[L1ManagerInterface],
         origin_device: torch.device | int | None,
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         """
         Decide which L1 manager reserves each key for a store from one GPU.
 
@@ -76,10 +78,10 @@ class WritePolicy(ABC):
 
     def select_spill_targets(
         self,
-        l1_manager_id: int,
+        l1_manager_id: L1ManagerId,
         origin_device: torch.device | int | None,
         l1_managers: list[L1ManagerInterface],
-    ) -> list[int]:
+    ) -> list[L1ManagerId]:
         """
         Name the L1 managers to try, in order, when one runs out of memory.
 
@@ -158,7 +160,7 @@ class DefaultWritePolicy(WritePolicy):
         self,
         keys: list[ObjectKey],
         l1_managers: list[L1ManagerInterface],
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         """Reserve unfull-chunk keys in the unfull-chunk L1, the rest in the
         first L1.
 
@@ -207,7 +209,7 @@ class NumaWritePolicy(WritePolicy):
         self,
         keys: list[ObjectKey],
         l1_managers: list[L1ManagerInterface],
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         """Reserve all keys in the first L1 manager."""
         return {l1_managers[0].l1_manager_id: list(keys)}
 
@@ -216,16 +218,16 @@ class NumaWritePolicy(WritePolicy):
         keys: list[ObjectKey],
         l1_managers: list[L1ManagerInterface],
         origin_device: torch.device | int | None,
-    ) -> dict[int, list[ObjectKey]]:
+    ) -> dict[L1ManagerId, list[ObjectKey]]:
         """Reserve all keys in the L1 on the origin GPU's NUMA node."""
         return {self._preferred(l1_managers, origin_device): list(keys)}
 
     def select_spill_targets(
         self,
-        l1_manager_id: int,
+        l1_manager_id: L1ManagerId,
         origin_device: torch.device | int | None,
         l1_managers: list[L1ManagerInterface],
-    ) -> list[int]:
+    ) -> list[L1ManagerId]:
         """Return the other L1s ordered by NUMA distance from the full one."""
         by_id = {m.l1_manager_id: m for m in l1_managers}
         node = by_id[l1_manager_id].config.memory_config.numa_node
@@ -250,7 +252,7 @@ class NumaWritePolicy(WritePolicy):
         self,
         l1_managers: list[L1ManagerInterface],
         origin_device: torch.device | int | None,
-    ) -> int:
+    ) -> L1ManagerId:
         gpu_index = (
             origin_device.index
             if isinstance(origin_device, torch.device)

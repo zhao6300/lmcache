@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.object_group_classifier import ObjectGroupClassifier
@@ -23,6 +24,7 @@ optional-window object group (``AttnWindowDesc.optional_window``), e.g. the
 DeepSeek V4.1 sliding-window KV that vLLM can recompute by prefix replay."""
 
 
+@frozen_interface
 class StorePolicy(ABC):
     """
     Abstract interface for store decisions.

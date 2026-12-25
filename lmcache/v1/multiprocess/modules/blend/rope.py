@@ -25,9 +25,13 @@ _FP8_FLAVOR_TO_AT_SCALAR = {
     "fp8_e5m2": 23,  # at::ScalarType::Float8_e5m2
 }
 
-# at::ScalarType -> item size, for the float view a uint8 row is rotated
-# through (DeepSeek-V4: a bf16 rope tail inside the packed 584-byte record).
-_AT_SCALAR_ITEMSIZE = {5: 2, 6: 4, 15: 2}
+# at::ScalarType -> item size of the float view a uint8 row can be rotated
+# through (DeepSeek-V4: a bf16 rope tail inside the packed 584-byte record;
+# fp8_ds_mla: the bf16 rope tail ending its 656-byte record).
+_VIEW_SCALAR_ITEMSIZE = {
+    scalar: dtype.itemsize for dtype, scalar in _TORCH_TO_AT_SCALAR.items()
+}
+_AT_SCALAR_ITEMSIZE = _VIEW_SCALAR_ITEMSIZE
 
 
 class RopeWindowDoesNotFit(RuntimeError):
@@ -86,14 +90,15 @@ class _CBRopeState:
         its window declares a float view (a third ``group_rot`` element): one
         engine group can hold several kernel groups (e.g. a bf16 latent plus
         a uint8 fp8 index cache), and the rope kernel cannot rotate quantized
-        rows. The other exception is a per-tensor fp8 MLA latent (uint8 under
-        a declared fp8 ``kv_quant``): its ``hidden_dim``-wide row is the one
-        the window ends, which an index row is not. Legacy registrations
+        rows; a declared view also needs a ``hidden_dim`` (in bytes) the
+        window fits. The other exception is a per-tensor fp8 MLA latent
+        (uint8 under a declared fp8 ``kv_quant``): its ``hidden_dim``-wide row
+        is the one the window ends, which an index row is not. Legacy registrations
         (empty ``group_rot``) get ``(0, head_size)`` with no dtype-based skip.
 
         Returns:
-            ``(offset_elems, width_elems)``, or ``None`` when the group's
-            re-RoPE is skipped.
+            ``(offset_elems, width_elems)``, in view elements for a packed
+            record, or ``None`` when the group's re-RoPE is skipped.
 
         Raises:
             RuntimeError: If ``engine_group_idx`` is outside a non-empty map.
@@ -131,8 +136,19 @@ class _CBRopeState:
         entry = self.group_rot[engine_group_idx]
         if entry is None:
             return None
-        if dtype is not None and not dtype.is_floating_point and len(entry) < 3:
-            return None
+        if dtype is not None and not dtype.is_floating_point:
+            if len(entry) < 3:
+                return None
+            # A packed record rotates through its float view, so the window
+            # must fit the row: a side plane sharing the engine group (the
+            # indexer K) or a row whose width is unknown is only copied.
+            itemsize = _VIEW_SCALAR_ITEMSIZE.get(int(entry[2]))
+            if (
+                hidden_dim is None
+                or itemsize is None
+                or (entry[0] + entry[1]) * itemsize > hidden_dim
+            ):
+                return None
         return (entry[0], entry[1])
 
     def view_scalar_for_group(self, engine_group_idx: int) -> "int | None":

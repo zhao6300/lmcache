@@ -23,7 +23,7 @@ from lmcache.v1.common.periodic_thread import (
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, num_packed_tokens
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
 
 if TYPE_CHECKING:
     # First Party
@@ -62,7 +62,9 @@ class Session:
     # groups that lookup locked, which differ when an optional window was
     # present for one lookup and absent for the other.
     replaced_locked_gids: dict[int, tuple[int, ...]] = field(default_factory=dict)
-    _prefetch_owners: dict[ObjectKey, int] = field(default_factory=dict, repr=False)
+    _prefetch_owners: dict[ObjectKey, L1ManagerId] = field(
+        default_factory=dict, repr=False
+    )
     extras: dict[str, Any] = field(default_factory=dict)
     # End token offset of the last range the engine actually looked up, i.e.
     # the prompt. Set only by ``begin_lookup``; ``lookup_ipc_key`` cannot serve
@@ -80,13 +82,19 @@ class Session:
     lookup_layout: "LayoutDescEntry | None" = None
 
     def set_tokens(self, packed_token_ids: bytes) -> None:
-        """Update the token sequence (idempotent, replaces not extends).
+        """Update the token sequence without rolling back to an older prefix.
 
         Args:
             packed_token_ids: Complete packed token sequence, starting at
                 position 0.
         """
         with self._lock:
+            # TP stores can arrive out of order. A late prefix must not
+            # shrink the session while another rank reads its parent hash.
+            if len(packed_token_ids) < len(self.tokens) and self.tokens.startswith(
+                packed_token_ids
+            ):
+                return
             self.tokens = packed_token_ids
 
     def update_from_key(self, key: IPCCacheServerKey) -> None:
@@ -286,7 +294,7 @@ class Session:
         self,
         hit_chunks: int,
         locked_gids: tuple[int, ...],
-        l1_owners: dict[ObjectKey, int] | None = None,
+        l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     ) -> None:
         """Record the lock set acquired by the current lookup."""
         with self._lock:
@@ -294,7 +302,7 @@ class Session:
             self.prefetch_locked_gids = locked_gids
             self._prefetch_owners = dict(l1_owners) if l1_owners is not None else {}
 
-    def get_prefetch_owners(self) -> dict[ObjectKey, int]:
+    def get_prefetch_owners(self) -> dict[ObjectKey, L1ManagerId]:
         """Snapshot the L1 owners whose read locks this session's lookup retained."""
         with self._lock:
             return self._prefetch_owners.copy()

@@ -20,7 +20,8 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.storage_controllers import write_policy
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
+from tests.v1.distributed.utils import l1_managers_of, record_l1_managers
 import lmcache.v1.memory_management as memory_management
 
 pytestmark = pytest.mark.no_shared_allocator
@@ -45,6 +46,11 @@ NumaStoreFactory = Callable[..., tuple[StorageManager, tuple[BaseL1Manager, ...]
 def key(index: int) -> ObjectKey:
     """Return a deterministic test key."""
     return ObjectKey(ObjectKey.IntHash2Bytes(index), "numa-test", 0)
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.fixture
@@ -83,17 +89,17 @@ def numa_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[NumaStoreFactory]:
             )
         )
         stores.append(store)
-        return store, tuple(cast(BaseL1Manager, m) for m in store.l1_managers())
+        return store, tuple(cast(BaseL1Manager, m) for m in l1_managers_of(store))
 
     yield create
     for store in reversed(stores):
         store.close()
 
 
-def owner_tag(store: StorageManager, objects: dict) -> set[str]:
-    """Return the tags of the L1s that hold the reserved objects."""
-    by_id = {m.l1_manager_id: m.config.tag for m in store.l1_managers()}
-    return {by_id[owner] for owner in l1_owners_of(objects).values()}
+def owner_tag(store: StorageManager, owners: dict) -> set[str]:
+    """Return the tags of the L1s ``reserve_write`` reports holding the keys."""
+    by_id = {m.l1_manager_id: m.config.tag for m in l1_managers_of(store)}
+    return {by_id[owner] for owner in owners.values()}
 
 
 @pytest.mark.parametrize(
@@ -112,8 +118,8 @@ def test_store_goes_to_the_l1_of_the_gpus_node(
     numa_store: NumaStoreFactory, origin: torch.device | int | None, expected_tag: str
 ) -> None:
     store, _ = numa_store()
-    objects = store.reserve_write([key(1)], LAYOUT, origin_device=origin)
-    assert owner_tag(store, objects) == {expected_tag}
+    _, owners = store.reserve_write([key(1)], LAYOUT, origin_device=origin)
+    assert owner_tag(store, owners) == {expected_tag}
 
 
 def test_full_l1_spills_to_the_nearest_node_first(
@@ -122,13 +128,13 @@ def test_full_l1_spills_to_the_nearest_node_first(
     store, (node0, node1, node2) = numa_store((1, 1, 1))
     placed = []
     for index in range(1, 4):
-        objects = store.reserve_write([key(index)], LAYOUT, origin_device=0)
+        objects, owners = store.reserve_write([key(index)], LAYOUT, origin_device=0)
         assert len(objects) == 1
-        placed.append(owner_tag(store, objects))
+        placed.append(owner_tag(store, owners))
 
     # Own node first, then node 2 (distance 21), then node 1 (distance 32).
     assert placed == [{"numa0"}, {"numa2"}, {"numa1"}]
-    assert store.reserve_write([key(4)], LAYOUT, origin_device=0) == {}
+    assert store.reserve_write([key(4)], LAYOUT, origin_device=0) == ({}, {})
     assert [m.get_memory_usage()[0] for m in (node0, node1, node2)] == [
         OBJECT_BYTES
     ] * 3
@@ -138,10 +144,10 @@ def test_a_batch_that_does_not_fit_moves_together(
     numa_store: NumaStoreFactory,
 ) -> None:
     store, (node0, _, node2) = numa_store((1, 1, 2))
-    objects = store.reserve_write([key(1), key(2)], LAYOUT, origin_device=0)
+    objects, owners = store.reserve_write([key(1), key(2)], LAYOUT, origin_device=0)
 
     assert set(objects) == {key(1), key(2)}
-    assert owner_tag(store, objects) == {"numa2"}
+    assert owner_tag(store, owners) == {"numa2"}
     assert node0.get_memory_usage()[0] == 0
 
 
@@ -150,8 +156,8 @@ def test_spilled_objects_complete_and_read_from_the_node_that_holds_them(
 ) -> None:
     store, (node0, _, node2) = numa_store((1, 1, 1))
     for index in (1, 2):
-        objects = store.reserve_write([key(index)], LAYOUT, origin_device=0)
-        store.finish_write(list(objects), l1_owners_of(objects))
+        objects, owners = store.reserve_write([key(index)], LAYOUT, origin_device=0)
+        store.finish_write(list(objects), owners)
 
     assert node0.get_object_state(key(1)) is not None
     assert node2.get_object_state(key(2)) is not None
