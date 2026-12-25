@@ -573,6 +573,12 @@ def tokens_per_group_block(
     """
     if is_scratch_group(group, store_replay_windows=store_replay_windows):
         return 0
+    block_size = getattr(group, "block_size", None)
+    if _manager_config(group) is not None and block_size is not None:
+        # vLLM after RFC #42449 keeps the span on the group itself. Under
+        # pipeline parallelism a group projected onto a stage can hold none of
+        # its layers, so it has no spec to read it from.
+        return block_size * (dcp_size if group.dcp_sharded else 1)
     spec = get_group_kv_cache_spec(group)
     if spec is None:
         return 0
@@ -887,19 +893,15 @@ def create_engine_group_infos_from_vllm(
         for engine_group_id, group in enumerate(vllm_groups):
             if not is_transferable_group(group):
                 continue
-            group_spec = get_group_kv_cache_spec(group)
-            # The spec's block_size is the logical tokens covered by one of
-            # this group's paged chunks (block IDs); the physical slot count
-            # per chunk is discovered later from the registered tensors.
-            # Under DCP the two diverge (see get_tokens_per_block).
-            group_tokens_per_block[engine_group_id] = get_tokens_per_block(
-                group_spec,
-                dcp_size,
-                store_replay_windows=store_replay_windows,
-                scratch=is_scratch_group(
-                    group, store_replay_windows=store_replay_windows
-                ),
+            # The block_size is the logical tokens covered by one of this
+            # group's paged chunks (block IDs); the physical slot count per
+            # chunk is discovered later from the registered tensors. Under DCP
+            # the two diverge (see get_tokens_per_block). The group may hold
+            # no layer of this pipeline stage, and then no spec.
+            group_tokens_per_block[engine_group_id] = tokens_per_group_block(
+                group, dcp_size, store_replay_windows=store_replay_windows
             )
+            group_spec = get_group_kv_cache_spec(group)
             if is_registered_per_request_state(group_spec):
                 per_request_state_groups.add(engine_group_id)
             elif group_tokens_per_block[engine_group_id] == 0:

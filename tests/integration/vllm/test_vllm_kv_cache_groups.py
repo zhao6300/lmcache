@@ -15,6 +15,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     has_prefix_replay,
     is_scratch_spec,
     is_windowed_group,
+    tokens_per_group_block,
     vllm_mamba_cache_mode,
 )
 from lmcache.v1.common.group_view import (
@@ -735,6 +736,40 @@ def test_conversion_reads_kv_cache_group_manager_config() -> None:
     assert [g.sw_size_tokens for g in spec] == [-1, 64, 16]
     assert [g.tokens_per_block for g in spec] == [32, 32, 16]
     assert [g.recurrent_state for g in spec] == [False, False, True]
+
+
+class StageKVCacheGroup(KVCacheGroup):
+    """A ``KVCacheGroup`` projected onto one pipeline stage, as vLLM after
+    vllm-project/vllm#71176 hands it to a worker: it holds only the stage's
+    layers and has no whole-group ``distinct_specs``."""
+
+    distinct_specs = None  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_conversion_skips_groups_without_layers_on_this_stage(
+    dcp_size: int,
+) -> None:
+    """A group whose layers all live on another pipeline stage has no spec on
+    this worker; its block span comes from the group itself."""
+    groups = [
+        StageKVCacheGroup({"layer.0": AttentionSpec(16)}, FullAttentionManager, 16),
+        StageKVCacheGroup(
+            {}, SlidingWindowManager, 64, SimpleNamespace(sliding_window=128)
+        ),
+        StageKVCacheGroup({"layer.1": AttentionSpec(16)}, FullAttentionManager, 16),
+    ]
+
+    spec = create_engine_group_infos_from_vllm(
+        SimpleNamespace(kv_cache_groups=groups),
+        _same_shape_caches(["layer.0", "layer.1"]),
+        dcp_size=dcp_size,
+    )
+
+    assert sorted(g.engine_group_id for g in spec) == [0, 2]
+    assert {g.tokens_per_block for g in spec} == {16 * dcp_size}
+    assert get_group_kv_cache_spec(groups[1]) is None
+    assert tokens_per_group_block(groups[1], dcp_size) == 64 * dcp_size
 
 
 @pytest.mark.parametrize("prefix_caching", [True, False], ids=["on", "off"])
