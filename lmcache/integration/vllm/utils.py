@@ -60,6 +60,18 @@ def vllm_layout_hints(
     return hints  # type: ignore[return-value]
 
 
+def _is_head_major_slot_spec(spec: object) -> bool:
+    """Return whether the spec groups its packed head slots by KV head.
+
+    vLLM before vllm-project/vllm#76118 flags it as ``kv_head_major_slots``;
+    later vLLM names the packing ``head_slot_layout`` (a ``StrEnum``), of which
+    ``"head_major"`` is this order.
+    """
+    if getattr(spec, "kv_head_major_slots", False):
+        return True
+    return str(getattr(spec, "head_slot_layout", "")) == "head_major"
+
+
 def _packed_head_slot_hints(kv_cache_config: object | None) -> dict[str, Any]:
     """Report the packed head-slot shape of the transferable groups."""
     if kv_cache_config is None:
@@ -79,7 +91,7 @@ def _packed_head_slot_hints(kv_cache_config: object | None) -> dict[str, Any]:
         num_slots = getattr(spec, "num_head_slots", None)
         if num_slots is not None:
             slots.add(int(num_slots))
-        head_major = head_major or bool(getattr(spec, "kv_head_major_slots", False))
+        head_major = head_major or _is_head_major_slot_spec(spec)
     hints: dict[str, Any] = {}
     if len(slots) == 1:
         hints["num_head_slots"] = slots.pop()

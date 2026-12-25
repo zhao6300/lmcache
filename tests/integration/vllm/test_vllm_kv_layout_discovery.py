@@ -230,6 +230,23 @@ class TestPackedHeadSlotHints:
         assert hints["num_head_slots"] == 16
         assert hints["kv_head_major_slots"] is True
 
+    @pytest.mark.parametrize(
+        "layout,head_major", [("head_major", True), ("opaque", False)]
+    )
+    def test_head_slot_layout_reports_head_major_order(self, layout, head_major):
+        """vLLM after vllm-project/vllm#76118 names the packing
+        ``head_slot_layout`` instead of ``kv_head_major_slots``."""
+        spec = SimpleNamespace(num_head_slots=16, head_slot_layout=layout)
+        group = SimpleNamespace(
+            kv_cache_specs={"layer.0": spec}, enable_kv_transfer=True
+        )
+        kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
+
+        hints = vllm_layout_hints(make_vllm_config("LBNHC"), kv_cache_config)
+
+        assert hints["num_head_slots"] == 16
+        assert hints.get("kv_head_major_slots", False) is head_major
+
     def test_non_transferable_group_is_not_reported(self):
         spec = SimpleNamespace(num_head_slots=16, kv_head_major_slots=True)
         group = SimpleNamespace(
