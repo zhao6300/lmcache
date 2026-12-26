@@ -1912,10 +1912,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         tracker.num_stored_tokens = full_chunk_tokens
         tracker.num_lmcache_hit_tokens = ret
         # The retrieve skips the vLLM-covered tokens in every group, so the
-        # window is restored only when vLLM's own hit ends before it.
+        # window is restored only when vLLM's own hit ends before it. The
+        # window holds none of the decoder replay layers' groups, which vLLM
+        # does not register as windows: they rebuild theirs from the request's
+        # own tokens, so vLLM takes the window only with a window of them left.
         tracker.window_loaded = (
             bool(self._prefix_replay_group_ids)
             and num_computed_tokens <= ret - self._prefix_replay_tokens
+            and len(request.all_token_ids) - ret >= self._prefix_replay_tokens
             and self.scheduler_adapter.query_lookup_window(request.request_id)
         )
         if ret != full_chunk_tokens:
@@ -1982,6 +1986,27 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if tracker is None or not tracker.window_loaded:
             return loaded
         return tuple(sorted(set(loaded) | set(self._prefix_replay_group_ids)))
+
+    def get_loaded_kv_cache_group_ids_for_prefix(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        """KV cache groups this connector's load restores for ``request`` when
+        vLLM takes its hit up to ``end_token``.
+
+        The window ends at the lookup's hit, so a hit vLLM takes shorter
+        restores only vLLM's default groups.
+
+        Args:
+            request: The request whose load is being scheduled.
+            end_token: The token count vLLM's hit ends at.
+
+        Returns:
+            The restored KV cache group ids.
+        """
+        tracker = self.request_trackers.get(request.request_id)
+        if tracker is not None and end_token != tracker.num_lmcache_hit_tokens:
+            return super().get_loaded_kv_cache_group_ids(request)
+        return self.get_loaded_kv_cache_group_ids(request)
 
     def on_new_request(self, request: "Request") -> None:
         """Submit an LMCache lookup when a request enters the waiting queue.

@@ -202,16 +202,35 @@ outright.
 DeepSeek V4.1 (`SlidingWindowMLASpec` with `prefix_replay_tokens = 128`) does
 not prefix-cache its sliding-window groups. After a hit, vLLM re-runs the last
 `prefix_replay_tokens` tokens to rebuild the windows, unless the connector's
-`get_loaded_kv_cache_group_ids` reports those groups loaded
+`get_loaded_kv_cache_group_ids_for_prefix` reports those groups loaded
 (`_load_restores_replay_window` in vLLM's scheduler). `has_prefix_replay`
 (`kv_cache_groups.py`) detects such a spec.
 
+LMCache follows DeepInfer's split of the model at its last KV source layer
+(layer 20 of 40):
+
+- The layers before it, and layer 20 itself, compute every prompt token, so
+  their window rows are valid at any position. These are the replay groups
+  LMCache stores and restores.
+- The decoder replay layers after it (21-39) run on only the trailing rows of
+  each prefill step, so their rows inside a prompt are stale. vLLM gives them
+  groups of their own, rebuilt by the replay (`rebuilt_by_replay`, no
+  `prefix_replay_tokens`), which LMCache treats as scratch: they are never
+  stored. vLLM reads none of their rows below a restored window's hit and
+  rebuilds their window from the request's own uncached tokens.
+
+```
+prompt P, hit H (window loaded), 128-token window
+layers 0-20   read the restored window [H - 128, H), compute [H, P)
+layers 21-39  read nothing below H; their last 128 rows of [H, P) are their own
+```
+
 **Switch.** Off by default (`lmcache.mp.store_replay_windows` in vLLM's
-`kv_connector_extra_config`): a window costs a fixed ~3 MB per request
-(40 layers x 128 rows x 584 B on DeepSeek V4.1), as much as the global KV of
-about 1.7k tokens, and saves a 128-token replay. That is worth it on long
-prompts and not on short ones. When off, the replay groups stay scratch and
-the connector never queries the window.
+`kv_connector_extra_config`): a window costs a fixed ~1.6 MB per request
+(21 layers x 128 rows x 584 B on DeepSeek V4.1), as much as the global KV of
+about 900 tokens, and saves a 128-token replay of the first 21 layers. That is
+worth it on long prompts and not on short ones. When off, the replay groups
+stay scratch and the connector never queries the window.
 
 **Registration.** With the switch on, `is_scratch_spec` returns false for a
 prefix-replay spec, so its groups register like any sliding window, with
@@ -221,23 +240,28 @@ they must never share an object with the required groups: a missing window
 may not shorten the hit (see `bitmap_ops/README.md`). All replay groups must
 share one window in chunks.
 
-**Store.** DeepSeek V4.1 runs its decoder layers on only the trailing rows of
-each prefill step, so a window ending inside the prompt holds stale decoder
-rows. `GetStoreMetadata` therefore replaces the replay groups' blocks with
-vLLM's null block (`0`) in every chunk that ends before the prompt end, and
-the server skips those windows. A full window exists only in a chunk ending at
-or past the prompt end, which is stored only with
-`lmcache.mp.save_decode_cache` set; without it, windows are stored only when
-the prompt length is a multiple of the chunk size. Example, chunk 256,
-prompt 600 tokens, 200 generated (800 in all):
+**Store.** As DeepInfer stores one window per request, `GetStoreMetadata`
+replaces the replay groups' blocks with vLLM's null block (`0`) in every chunk
+ending before the prompt's last chunk starts (`(P - 1) // C * C`), and the
+server skips those windows. The chunk ending there and every later one keep
+theirs: the last full chunk of the prompt, the one ending at the prompt end,
+and, with `lmcache.mp.save_decode_cache`, the decode chunks. A next round of a
+chat hits at the last full chunk of the previous prompt, `(P - 1) // C * C`
+when P is not a multiple of C, and finds its window there. Unfull chunks
+(`lmcache.mp.save_unfull_chunk`) keep the window ending at their boundary. Example, chunk 256, prompt 600
+tokens, 200 generated (800 in all):
 
 | chunk | tokens | window stored |
 |---|---|---|
 | 0 | 0-255 | no (null) |
-| 1 | 256-511 | no (null) |
+| 1 | 256-511 | yes: 512 = (600 - 1) // 256 * 256 |
 | 2 | 512-767 | yes, with `save_decode_cache` (ends past the prompt) |
 
-The connector skips the replay for a request only when all three hold:
+This needs a vLLM that gives the decoder replay layers their own groups: an
+older vLLM registers them as replay groups, and a window ending inside the
+prompt would then carry their stale rows.
+
+The connector skips the replay for a request only when all of these hold:
 
 1. Its lookup hit a positive count, and every LMCache server answers
    `QUERY_LOOKUP_WINDOW` true: the lookup locked the windows of every
@@ -245,13 +269,17 @@ The connector skips the replay for a request only when all three hold:
 2. `num_computed_tokens <= hit - prefix_replay_tokens`. The retrieve skips the
    tokens vLLM's own prefix cache covers in every group, so the window is
    restored only when vLLM's hit ends before it.
-3. The request goes on to load (`update_state_after_alloc`); without a
+3. `num_tokens - hit >= prefix_replay_tokens`, as vLLM requires: the decoder
+   replay layers then rebuild a whole window of their own, like DeepInfer's
+   cap of a hit at `L - 134`. A full-prompt hit therefore never loads a window
+   and gives back a whole chunk.
+4. vLLM takes the hit up to its end: `get_loaded_kv_cache_group_ids_for_prefix`
+   reports the window only at `end_token == hit`.
+5. The request goes on to load (`update_state_after_alloc`); without a
    retrieve no window reaches vLLM's blocks.
 
-`tracker.window_loaded` records the outcome, and `get_loaded_kv_cache_group_ids`
-then adds the replay groups to vLLM's default. A loaded window also spares the
-whole-chunk give-back on a full-prompt hit: vLLM does not floor that hit, so
-the usual one-token recompute applies. Each such request counts once in the
+`tracker.window_loaded` records the outcome, and the loaded-groups hooks then
+add the replay groups to vLLM's default. Each such request counts once in the
 connector stats (`LMCache MP window loads`).
 
 Any failed condition leaves vLLM's default: it loads the global KV and

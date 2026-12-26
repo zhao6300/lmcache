@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The scheduler connector declares prefix-replay windows loaded only when
-the lookup served them and vLLM's own hit leaves the window to the load."""
+the lookup served them, vLLM's own hit leaves the window to the load, and at
+least a window of tokens is left: a stored window holds none of the decoder
+replay layers, which rebuild theirs from the request's own tokens."""
 
 # Standard
 from types import SimpleNamespace
@@ -82,6 +84,7 @@ def _connector(hit_tokens: int, window_served: bool) -> LMCacheMPConnector:
     connector._full_hit_holds_back_last_token = True
     connector._prefix_replay_group_ids = REPLAY_GROUPS
     connector._save_unfull_chunk = False
+    connector._boundary_state_groups = []
     connector._kv_cache_config = SimpleNamespace(
         prefix_cacheable_group_ids=GLOBAL_GROUPS
     )
@@ -123,21 +126,45 @@ def test_unknown_request_gets_vllm_default():
     assert connector.get_loaded_kv_cache_group_ids(_request(CHUNK)) == GLOBAL_GROUPS
 
 
-@pytest.mark.parametrize(
-    "window_served,matched",
-    [
-        # vLLM does not floor a hit whose window is loaded, so only the last
-        # token is recomputed.
-        pytest.param(True, 4 * CHUNK - 1, id="window-loaded"),
-        # Bounded replay floors the hit to a block, so a whole chunk goes back.
-        pytest.param(False, 3 * CHUNK, id="window-missing"),
-    ],
-)
-def test_full_prompt_hit_gives_back_a_chunk_only_without_window(window_served, matched):
+@pytest.mark.parametrize("window_served", [True, False])
+def test_full_prompt_hit_gives_back_a_chunk(window_served):
+    """A full-prompt hit leaves less than a window, so its window is never
+    loaded; bounded replay floors the hit to a block, so a whole chunk goes
+    back."""
     request = _request(4 * CHUNK)
     connector = _connector(hit_tokens=4 * CHUNK, window_served=window_served)
 
-    assert connector.get_num_new_matched_tokens(request, 0)[0] == matched
+    assert connector.get_num_new_matched_tokens(request, 0)[0] == 3 * CHUNK
+    assert connector.get_loaded_kv_cache_group_ids(request) == GLOBAL_GROUPS
+
+
+@pytest.mark.parametrize(
+    "num_tokens,expected",
+    [
+        pytest.param(2 * CHUNK + REPLAY_TOKENS, GLOBAL_GROUPS + REPLAY_GROUPS),
+        pytest.param(2 * CHUNK + REPLAY_TOKENS - 1, GLOBAL_GROUPS),
+    ],
+    ids=["a-window-left", "less-than-a-window-left"],
+)
+def test_window_loads_only_with_a_window_of_tokens_left(num_tokens, expected):
+    request = _request(num_tokens)
+    connector = _connector(hit_tokens=2 * CHUNK, window_served=True)
+
+    connector.get_num_new_matched_tokens(request, 0)
+
+    assert connector.get_loaded_kv_cache_group_ids(request) == tuple(sorted(expected))
+
+
+def test_window_is_restored_only_at_the_hit_it_ends():
+    """vLLM may take fewer tokens than the hit; the window then restores
+    nothing at the end it takes."""
+    request = _request(4 * CHUNK)
+    connector = _connector(hit_tokens=2 * CHUNK, window_served=True)
+    connector.get_num_new_matched_tokens(request, 0)
+
+    loaded = connector.get_loaded_kv_cache_group_ids_for_prefix
+    assert loaded(request, 2 * CHUNK) == tuple(sorted(GLOBAL_GROUPS + REPLAY_GROUPS))
+    assert loaded(request, 2 * CHUNK - 16) == GLOBAL_GROUPS
 
 
 @pytest.mark.parametrize(

@@ -404,11 +404,10 @@ class LMCacheMPRequestMetadata:
                 tokens. Defaults to storing only complete chunks within the
                 initial prompt, including when decode fills its partial tail.
             prefix_replay_group_ids: Engine groups whose sliding window vLLM
-                recomputes by prefix replay. Their blocks are replaced by the
-                null block in every chunk ending before the prompt end, so the
-                server skips those windows: DeepSeek V4.1 runs its decoder
-                layers on only the trailing rows of each prefill step, so a
-                window ending inside the prompt holds stale decoder rows.
+                recomputes by prefix replay. As DeepInfer stores one window
+                per request, their blocks are replaced by the null block in
+                every chunk ending before the prompt's last chunk starts
+                (``(P - 1) // C * C``), so the server skips those windows.
             per_request_state_groups: Engine groups holding per-request state;
                 their block rides with every stored chunk.
             num_hash_lookahead_tokens: vLLM's ``num_hash_lookahead_tokens``:
@@ -486,6 +485,11 @@ class LMCacheMPRequestMetadata:
                 tokens_per_chunk=lmcache_tokens_per_chunk,
                 per_request_state_groups=per_request_state_groups,
             )
+            last_window_end = (
+                (tracker.num_prompt_tokens - 1)
+                // lmcache_tokens_per_chunk
+                * lmcache_tokens_per_chunk
+            )
             for group_idx in prefix_replay_group_ids:
                 blocks_per_chunk = (
                     lmcache_tokens_per_chunk // group_tokens_per_block[group_idx]
@@ -494,7 +498,7 @@ class LMCacheMPRequestMetadata:
                     chunk_end = start_token_idx + (chunk_idx + 1) * (
                         lmcache_tokens_per_chunk
                     )
-                    if chunk_end >= tracker.num_prompt_tokens:
+                    if chunk_end >= last_window_end:
                         break
                     lo = chunk_idx * blocks_per_chunk
                     block_ids[group_idx][lo : lo + blocks_per_chunk] = [

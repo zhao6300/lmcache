@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prefix-replay windows are stored only for chunks ending at or past the
-prompt end, where every layer's window was computed."""
+"""Prefix-replay windows are stored, as DeepInfer stores one window per
+request, only for the last chunk boundary before the prompt end and the chunks
+after it. The groups vLLM registers as replay windows hold rows computed for
+every token; the decoder replay layers' groups are not registered."""
 
 # Standard
 from types import SimpleNamespace
@@ -55,9 +57,11 @@ def _store(tracker: LMCacheMPRequestTracker) -> LMCacheMPRequestMetadata:
     return meta
 
 
-def test_prompt_chunks_null_only_the_replay_window():
-    """Chunks ending before the prompt end keep global KV and drop the
-    window; the chunk ending exactly at the prompt end keeps both."""
+def test_prompt_chunks_keep_the_window_from_the_last_boundary_before_the_end():
+    """Chunks ending before (P - 1) // C * C keep global KV and drop the
+    window; that boundary's chunk and the one ending at the prompt end keep
+    both, so a request repeating the prompt, which reloads all but its last
+    chunk, finds a window too."""
     tokens = list(range(NUM_PROMPT_TOKENS))
     tracker = _tracker(tokens)
     tracker.increase_num_scheduled_tokens(NUM_PROMPT_TOKENS)
@@ -66,7 +70,7 @@ def test_prompt_chunks_null_only_the_replay_window():
 
     assert (meta.op.start, meta.op.end) == (0, 192)
     assert meta.op.block_ids[0] == [1, 2, 3]
-    assert meta.op.block_ids[1] == [VLLM_NULL_BLOCK_ID] * 4 + [105, 106]
+    assert meta.op.block_ids[1] == [VLLM_NULL_BLOCK_ID] * 2 + [103, 104, 105, 106]
 
 
 def test_decode_chunks_keep_the_window():

@@ -1450,13 +1450,13 @@ def test_connector_reads_replay_and_scratch_from_the_group():
 def test_conversion_reads_real_vllm_groups():
     """vLLM's own group objects, for a build whose groups carry their
     allocation policy: the replayed window, the window of a compressor-state
-    group, and a group a pipeline stage holds no layers of."""
+    group, a group a pipeline stage holds no layers of, and a group the replay
+    rebuilds (DeepSeek V4.1's decoder replay layers), which is never stored."""
     manager_module = pytest.importorskip("vllm.v1.core.single_type_kv_cache_manager")
     interface = pytest.importorskip("vllm.v1.kv_cache_interface")
     if not hasattr(manager_module.SlidingWindowManager, "layer_config"):
         pytest.skip("vLLM keeps the sliding window on the KV cache spec")
     # Standard
-    from dataclasses import replace
 
     # First Party
     from lmcache.integration.vllm.kv_cache_groups import (
@@ -1488,9 +1488,14 @@ def test_conversion_reads_real_vllm_groups():
     compressor = interface.KVCacheGroup.from_layers(
         {"layer.3": sliding.layer_config(spec(32), sliding_window=8)}
     )
-    other_stage = replace(
-        replayed, kv_cache_specs={}, unprojected_specs=replayed.distinct_specs
+    rebuilt = interface.KVCacheGroup.from_layers(
+        {
+            "layer.4": sliding.layer_config(
+                spec(32), sliding_window=128, rebuilt_by_replay=True
+            )
+        }
     )
+    other_stage = replayed.for_layers(())
 
     assert not is_scratch_group(full)
     assert is_scratch_group(replayed)
@@ -1501,9 +1506,11 @@ def test_conversion_reads_real_vllm_groups():
     assert is_scratch_group(other_stage)
     assert get_group_sliding_window(other_stage) == 128
 
-    caches = _same_shape_caches(["layer.0", "layer.1", "layer.2", "layer.3"])
+    assert is_scratch_group(rebuilt, store_replay_windows=True)
+
+    caches = _same_shape_caches(["layer.0", "layer.1", "layer.2", "layer.3", "layer.4"])
     infos = create_engine_group_infos_from_vllm(
-        MockKVCacheConfig(kv_cache_groups=[full, replayed, compressor]),
+        MockKVCacheConfig(kv_cache_groups=[full, replayed, compressor, rebuilt]),
         caches,
         store_replay_windows=True,
     )
