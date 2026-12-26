@@ -34,6 +34,7 @@ from lmcache.integration.vllm.lmcache_mp_connector import (  # noqa: E402
 )
 from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPWorkerMetadata,
+    StorePins,
 )
 from lmcache.v1.multiprocess.custom_types import SessionEndInfo  # noqa: E402
 
@@ -315,6 +316,7 @@ def _scheduler_connector(lazy_offload: bool) -> SimpleNamespace:
         request_trackers={},
         _pinned_boundary_state_blocks={},
         _delay_free_req_ids=set(),
+        _store_pins=StorePins(1),
         _kv_cache_events=None,
         _cleanup_request_tracker=MagicMock(),
         _can_store=True,

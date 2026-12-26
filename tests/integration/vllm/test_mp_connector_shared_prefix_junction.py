@@ -53,6 +53,8 @@ def test_boundary_is_set_on_every_poll(
     connector._hit_alignment_tokens = CHUNK
     connector._connector_stats = MagicMock()
     connector._boundary_state_groups = [1] if hybrid else []
+    connector._prefix_replay_group_ids = ()
+    connector._prefix_replay_tokens = 0
     request: Any = SimpleNamespace(
         request_id="req",
         status=None,
