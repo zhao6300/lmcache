@@ -11,8 +11,13 @@ import torch
 
 # First Party
 from lmcache.v1.common.system_detection import NumaTopology
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import (
+    UNFULL_CHUNK_ATTRIBUTE,
+    MemoryLayoutDesc,
+    ObjectKey,
+)
 from lmcache.v1.distributed.config import (
+    UNFULL_CHUNK_L1_TAG,
     EvictionConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
@@ -43,9 +48,12 @@ TOPOLOGY = NumaTopology(
 NumaStoreFactory = Callable[..., tuple[StorageManager, tuple[BaseL1Manager, ...]]]
 
 
-def key(index: int) -> ObjectKey:
-    """Return a deterministic test key."""
-    return ObjectKey(ObjectKey.IntHash2Bytes(index), "numa-test", 0)
+def key(index: int, tail: bool = False) -> ObjectKey:
+    """Return a deterministic test key; ``tail`` marks an unfull chunk's."""
+    obj_key = ObjectKey(ObjectKey.IntHash2Bytes(index), "numa-test", 0)
+    if tail:
+        obj_key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
+    return obj_key
 
 
 @pytest.fixture(autouse=True)
@@ -67,6 +75,7 @@ def numa_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[NumaStoreFactory]:
 
     def create(
         objects_per_node: tuple[int, ...] = (2, 2, 2),
+        unfull_chunk_objects: int = 0,
     ) -> tuple[StorageManager, tuple[BaseL1Manager, ...]]:
         configs = [
             L1ManagerConfig(
@@ -86,6 +95,7 @@ def numa_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[NumaStoreFactory]:
                 eviction_config=EvictionConfig("noop"),
                 l1_manager_configs=configs,
                 write_policy="numa",
+                unfull_chunk_l1_size_in_bytes=unfull_chunk_objects * OBJECT_BYTES,
             )
         )
         stores.append(store)
@@ -169,3 +179,34 @@ def test_numa_aware_reports_whether_l1s_are_bound(
 ) -> None:
     store, _ = numa_store()
     assert store.numa_aware
+
+
+def test_unfull_chunks_go_to_the_unfull_chunk_l1(
+    numa_store: NumaStoreFactory,
+) -> None:
+    """Tails keep their own pool; the rest of the store follows its GPU."""
+    store, managers = numa_store(unfull_chunk_objects=2)
+    tags = {m.l1_manager_id: m.config.tag for m in managers}
+
+    _, owners = store.reserve_write(
+        [key(1, tail=True), key(2)], LAYOUT, origin_device=2
+    )
+
+    assert {k.chunk_hash: tags[o] for k, o in owners.items()} == {
+        key(1).chunk_hash: UNFULL_CHUNK_L1_TAG,
+        key(2).chunk_hash: "numa1",
+    }
+
+
+def test_full_nodes_do_not_spill_into_the_unfull_chunk_l1(
+    numa_store: NumaStoreFactory,
+) -> None:
+    """The unfull-chunk L1 is sized for tails only, so a full chunk that no
+    node L1 can hold fails instead of taking a tail's room."""
+    store, (*nodes, tail_l1) = numa_store((1, 1, 1), unfull_chunk_objects=2)
+    for index in range(1, 4):
+        objects, _ = store.reserve_write([key(index)], LAYOUT, origin_device=0)
+        assert len(objects) == 1
+
+    assert store.reserve_write([key(4)], LAYOUT, origin_device=0) == ({}, {})
+    assert tail_l1.get_memory_usage()[0] == 0

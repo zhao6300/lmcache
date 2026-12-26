@@ -1476,6 +1476,7 @@ def _parse_numa_aware_config(
         write_policy="numa",
         prefetch_inflight_watermark=args.l2_prefetch_inflight_watermark,
         periodic_notifier_interval_ms=args.periodic_notifier_interval_ms,
+        unfull_chunk_l1_size_in_bytes=_unfull_chunk_l1_size_in_bytes(args),
     )
 
 

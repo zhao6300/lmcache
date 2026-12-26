@@ -24,6 +24,34 @@ from lmcache.v1.distributed.internal_api import L1ManagerInterface
 logger = init_logger(__name__)
 
 
+def _split_unfull_chunks(
+    keys: list[ObjectKey], l1_managers: list[L1ManagerInterface]
+) -> tuple[dict[L1ManagerId, list[ObjectKey]], list[ObjectKey]]:
+    """Place unfull-chunk keys in the unfull-chunk L1.
+
+    Returns:
+        The placement of the unfull-chunk keys, and the keys left for the
+        caller to place. Without an unfull-chunk L1 every key is left, with a
+        warning when some are unfull-chunk keys.
+    """
+    unfull = [key for key in keys if is_unfull_chunk(key)]
+    if not unfull:
+        return {}, list(keys)
+    unfull_l1 = next(
+        (m for m in l1_managers if m.config.tag == UNFULL_CHUNK_L1_TAG), None
+    )
+    if unfull_l1 is None:
+        logger.warning(
+            "No unfull-chunk L1: placing %d unfull-chunk keys with the full "
+            "chunks, please use --unfull-chunk-l1-size-gb to configure memory "
+            "for unfull chunks",
+            len(unfull),
+        )
+        return {}, list(keys)
+    rest = [key for key in keys if not is_unfull_chunk(key)]
+    return {unfull_l1.l1_manager_id: unfull}, rest
+
+
 @frozen_interface
 class WritePolicy(ABC):
     """
@@ -167,24 +195,9 @@ class DefaultWritePolicy(WritePolicy):
         Without an unfull-chunk L1, unfull-chunk keys also go to the first L1,
         with a warning.
         """
-        unfull = [key for key in keys if is_unfull_chunk(key)]
-        if not unfull:
-            return {l1_managers[0].l1_manager_id: list(keys)}
-        unfull_l1 = next(
-            (m for m in l1_managers if m.config.tag == UNFULL_CHUNK_L1_TAG), None
-        )
-        if unfull_l1 is None:
-            logger.warning(
-                "No unfull-chunk L1: placing %d unfull-chunk keys in the first "
-                "L1, please use --unfull-chunk-l1-size-gb to configure memory "
-                "for unfull chunks",
-                len(unfull),
-            )
-            return {l1_managers[0].l1_manager_id: list(keys)}
-        targets = {unfull_l1.l1_manager_id: unfull}
-        rest = [key for key in keys if not is_unfull_chunk(key)]
+        targets, rest = _split_unfull_chunks(keys, l1_managers)
         if rest:
-            targets[l1_managers[0].l1_manager_id] = rest
+            targets.setdefault(l1_managers[0].l1_manager_id, []).extend(rest)
         return targets
 
 
@@ -195,7 +208,9 @@ class NumaWritePolicy(WritePolicy):
     When that L1 is out of memory the keys spill to the other nodes' L1s,
     nearest node first, so a full node does not fail a store another node can
     hold. A store without a known origin goes to the first L1, as in the
-    default policy.
+    default policy. Unfull-chunk keys go to the unfull-chunk L1, as in the
+    default policy, and no other key is placed or spilled there: it is sized
+    for tails only.
     """
 
     def __init__(self, topology: NumaTopology | None = None) -> None:
@@ -210,8 +225,9 @@ class NumaWritePolicy(WritePolicy):
         keys: list[ObjectKey],
         l1_managers: list[L1ManagerInterface],
     ) -> dict[L1ManagerId, list[ObjectKey]]:
-        """Reserve all keys in the first L1 manager."""
-        return {l1_managers[0].l1_manager_id: list(keys)}
+        """Reserve unfull-chunk keys in the unfull-chunk L1, the rest in the
+        first node L1."""
+        return self.select_write_targets_from(keys, l1_managers, None)
 
     def select_write_targets_from(
         self,
@@ -219,8 +235,13 @@ class NumaWritePolicy(WritePolicy):
         l1_managers: list[L1ManagerInterface],
         origin_device: torch.device | int | None,
     ) -> dict[L1ManagerId, list[ObjectKey]]:
-        """Reserve all keys in the L1 on the origin GPU's NUMA node."""
-        return {self._preferred(l1_managers, origin_device): list(keys)}
+        """Reserve unfull-chunk keys in the unfull-chunk L1, the rest in the
+        L1 on the origin GPU's NUMA node."""
+        targets, rest = _split_unfull_chunks(keys, l1_managers)
+        if rest:
+            owner = self._preferred(self._node_l1s(l1_managers), origin_device)
+            targets.setdefault(owner, []).extend(rest)
+        return targets
 
     def select_spill_targets(
         self,
@@ -228,13 +249,16 @@ class NumaWritePolicy(WritePolicy):
         origin_device: torch.device | int | None,
         l1_managers: list[L1ManagerInterface],
     ) -> list[L1ManagerId]:
-        """Return the other L1s ordered by NUMA distance from the full one."""
+        """Return the other node L1s ordered by NUMA distance from the full
+        one; none for the unfull-chunk L1 or an L1 not bound to a node."""
         by_id = {m.l1_manager_id: m for m in l1_managers}
         node = by_id[l1_manager_id].config.memory_config.numa_node
         if node is None:
             return []
         nodes_by_distance = self._get_topology().nodes_by_distance(node)
-        others = [m for m in l1_managers if m.l1_manager_id != l1_manager_id]
+        others = [
+            m for m in self._node_l1s(l1_managers) if m.l1_manager_id != l1_manager_id
+        ]
         return [
             m.l1_manager_id
             for m in sorted(
@@ -242,6 +266,12 @@ class NumaWritePolicy(WritePolicy):
                 key=lambda m: self._rank(m, nodes_by_distance),
             )
         ]
+
+    @staticmethod
+    def _node_l1s(
+        l1_managers: list[L1ManagerInterface],
+    ) -> list[L1ManagerInterface]:
+        return [m for m in l1_managers if m.config.tag != UNFULL_CHUNK_L1_TAG]
 
     def _get_topology(self) -> NumaTopology:
         if self._topology is None:

@@ -75,6 +75,11 @@ def test_lazy_initial_size_follows_the_same_shares() -> None:
     assert inits == [6 * GIB, 2 * GIB]
 
 
+def test_unfull_chunk_l1_comes_with_the_node_pools() -> None:
+    config = numa_config("--unfull-chunk-l1-size-gb", "2")
+    assert config.unfull_chunk_l1_size_in_bytes == 2 * GIB
+
+
 @pytest.mark.parametrize(
     "extra, message",
     [

@@ -106,6 +106,17 @@ eviction, L1 owners on `finish_write`, tags).
 - `NumaWritePolicy` returns the L1 whose `numa_node` is the origin GPU's node,
   and the first L1 when the origin or its node is unknown. Its spill order is
   the other L1s sorted by node distance from the full one.
+- Unfull-chunk keys go to the unfull-chunk L1 (`--unfull-chunk-l1-size-gb`,
+  tag `_unfull_chunks`), as under `DefaultWritePolicy`; the rest of the same
+  store follows its GPU. The unfull-chunk L1 is not bound to a node and is
+  never a spill target, because it is sized for tails: a full chunk spilled
+  there would evict the tails the next round reads.
+
+  ```
+  store from GPU 2: [chunk 0, chunk 1, tail]
+    -> numa1: [chunk 0, chunk 1]      _unfull_chunks: [tail]
+  numa1 full -> chunk spills to numa2, then numa0; never to _unfull_chunks
+  ```
 - `StorageManager` retries only keys that failed with `OUT_OF_MEMORY`, as one
   batch, on each spill target in order. A key that failed for another reason
   (for example a write conflict) is not retried. All pools full gives the same
@@ -150,9 +161,10 @@ section 2 is what changes DMA locality.
 - `tests/v1/test_numa_allocators.py`: the eager allocator asks for its node;
   a lazy allocator's pages report `bind:0` in `/proc/self/numa_maps`.
 - `tests/v1/distributed/test_numa_l1.py`: placement by GPU node, spill order,
-  batch spill, completion and reads of spilled objects.
+  batch spill, completion and reads of spilled objects, tails in the
+  unfull-chunk L1 and no spill into it.
 - `tests/v1/distributed/test_numa_l1_config.py`: the option forms, remainder,
-  lazy split, rejections, defaults unchanged.
+  lazy split, rejections, defaults unchanged, the unfull-chunk L1 kept.
 
 These run on a CPU-only host with one NUMA node. They cannot show that pages
 land on the right node of a multi-node machine, or the bandwidth change. Check

@@ -563,7 +563,9 @@ multiple of `T`.)
   addition to `--l1-size-gb`. Without it the server stores no tails.
 - The write policy selects it by the key's unfull-chunk mark
   (`UNFULL_CHUNK_ATTRIBUTE`): `DefaultWritePolicy` places those keys there
-  and every other key in the first L1. Tail keys have their own hashes, so a
+  and every other key in the first L1. `NumaWritePolicy`
+  (`--l1-numa-aware`) places them there too, and the other keys in the L1 of
+  the GPU's node, never spilling one into the unfull-chunk L1. Tail keys have their own hashes, so a
   lookup finds a tail only there. `LMCacheDrivenTransfer` only marks keys and
   keeps no state.
 - With it the server has two L1s, so the multi-L1 behaviour applies: reads
