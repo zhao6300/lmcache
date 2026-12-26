@@ -209,26 +209,26 @@ not prefix-cache its sliding-window groups. After a hit, vLLM re-runs the last
 LMCache follows DeepInfer's split of the model at its last KV source layer
 (layer 20 of 40):
 
-- The layers before it, and layer 20 itself, compute every prompt token, so
-  their window rows are valid at any position. These are the replay groups
-  LMCache stores and restores.
-- The decoder replay layers after it (21-39) run on only the trailing rows of
-  each prefill step, so their rows inside a prompt are stale. vLLM gives them
-  groups of their own, rebuilt by the replay (`rebuilt_by_replay`, no
+- The layers before it (0-19) compute every prompt token, so their window rows
+  are valid at any position. These are the replay groups LMCache stores and
+  restores.
+- The decoder replay layers from it on (20-39) run on only the trailing rows
+  of each prefill step. With a KV connector configured, vLLM gives them groups
+  of their own, rebuilt by the replay (`rebuilt_by_replay`, no
   `prefix_replay_tokens`), which LMCache treats as scratch: they are never
   stored. vLLM reads none of their rows below a restored window's hit and
   rebuilds their window from the request's own uncached tokens.
 
 ```
 prompt P, hit H (window loaded), 128-token window
-layers 0-20   read the restored window [H - 128, H), compute [H, P)
-layers 21-39  read nothing below H; their last 128 rows of [H, P) are their own
+layers 0-19   read the restored window [H - 128, H), compute [H, P)
+layers 20-39  read nothing below H; their last 128 rows of [H, P) are their own
 ```
 
 **Switch.** Off by default (`lmcache.mp.store_replay_windows` in vLLM's
-`kv_connector_extra_config`): a window costs a fixed ~1.6 MB per request
-(21 layers x 128 rows x 584 B on DeepSeek V4.1), as much as the global KV of
-about 900 tokens, and saves a 128-token replay of the first 21 layers. That is
+`kv_connector_extra_config`): a window costs a fixed ~1.5 MB per request
+(20 layers x 128 rows x 584 B on DeepSeek V4.1), as much as the global KV of
+about 850 tokens, and saves a 128-token replay of the first 20 layers. That is
 worth it on long prompts and not on short ones. When off, the replay groups
 stay scratch and the connector never queries the window.
 
