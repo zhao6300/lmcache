@@ -97,6 +97,28 @@ info reuses its source engine group's block IDs), so `STORE`/`RETRIEVE` receive
 `list[list[int]]` indexed by info order. The server loop is then trivial: for
 info `i`, use `gpu_block_ids[i]`.
 
+### Layout in the cache identity
+
+An object is a byte copy of some layers' blocks, but its key holds only the
+chunk hash, the kv rank and the object group id. The scheduler-side connector
+therefore sends a layout signature (`_kv_layout_tag`, 16 hex digits) as the
+`lmcache.tag.kv_layout` identity tag with every request. It hashes, per vLLM
+KV cache group, whether LMCache stores the group, its replay window, and every
+layer's spec class, block size, page size and sliding window, plus how many of
+each group's layers every pipeline stage holds. An engine whose layout differs
+starts from an empty namespace instead of reading objects it would misread:
+
+| Change | Why the old objects are wrong |
+|---|---|
+| MTP drafter on or off | one more full-attention layer per object |
+| `VLLM_PP_LAYER_PARTITION` `20,20` to `21,19` | a PP1 worker's kv rank now holds other layers |
+| `lmcache.mp.store_replay_windows` on, for a model with replay groups | the replay groups become object groups and renumber the rest |
+| a window rebuilt by the replay instead of stored | the group is no longer stored |
+
+Layer names and the block count are left out, so restarting the same
+configuration keeps its cache. `_KV_LAYOUT_TAG_VERSION` is bumped when what an
+object holds changes while the configuration stays the same.
+
 ### Per-group block sizes and compression
 
 There is no single "engine block size". Each group has two per-group

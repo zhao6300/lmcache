@@ -69,6 +69,7 @@ from lmcache.integration.vllm.kv_cache_groups import (
     create_engine_group_infos_from_vllm,
     get_group_prefix_replay_tokens,
     group_layer_specs,
+    group_sliding_window,
     group_specs,
     is_align_mode_mamba_group,
     is_per_request_state_group,
@@ -201,35 +202,71 @@ def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
 
 # Request-config key whose value becomes ``ObjectKeyIdentity.tags["kv_layout"]``.
 _KV_LAYOUT_TAG_KEY = "lmcache.tag.kv_layout"
+# Part of the KV layout tag. Bump it when what a stored object holds changes
+# while the KV cache config stays the same (e.g. which window rows a store
+# keeps), so engines stop reading the objects of the old format.
+_KV_LAYOUT_TAG_VERSION = 1
 
 
-def _kv_layout_tag(kv_cache_config: "KVCacheConfig | None") -> str:
+def _kv_layout_tag(
+    kv_cache_config: "KVCacheConfig | None", store_replay_windows: bool = False
+) -> str:
     """Return a short signature of the KV cache layout this engine writes.
 
-    A stored object is a byte copy of each layer's blocks, so it is only
-    valid for an engine with the same groups, layers and per-layer page
-    geometry. Keys do not otherwise depend on it: the same model restarted
-    with an MTP drafter (one more full-attention layer) reads the objects of
-    the run without it, and the copy runs past their end. The signature
-    lists, per KV cache group in order, every layer's spec class, block size
-    and page size; layer names and the block count are left out, so it is
-    stable across restarts of the same configuration.
+    A stored object is a byte copy of some layers' blocks, keyed only by
+    chunk, kv rank and object group. It is valid only for an engine that puts
+    the same layers, with the same page geometry and window, in that object
+    group of that kv rank. Otherwise the same model restarted with an MTP
+    drafter (one more full-attention layer) reads the objects of the run
+    without it and the copy runs past their end, and equal sizes are read
+    silently.
+
+    The signature covers, per KV cache group in order: whether LMCache stores
+    the group (``is_scratch_group``, which ``store_replay_windows`` changes for
+    prefix-replay groups), the tokens vLLM replays to rebuild its window, and
+    every layer's spec class, block size, page size and sliding window. It
+    also covers, per pipeline stage, how many of each group's layers the stage
+    holds: a worker stores its own stage's layers under a kv rank that does
+    not depend on the split. Layer names and the block count are left out, so
+    it is stable across restarts of the same configuration.
+    ``_KV_LAYOUT_TAG_VERSION`` changes it when what an object holds changes
+    without the config changing.
 
     Args:
         kv_cache_config: The scheduler's KV cache config, or ``None``.
+        store_replay_windows: ``lmcache.mp.store_replay_windows``.
 
     Returns:
         16 hex digits, or ``""`` when there is no config.
     """
     if kv_cache_config is None:
         return ""
+    # vLLM before pipeline-wide KV cache groups reports no stages.
+    stage_layers = [
+        stage.layers for stage in getattr(kv_cache_config, "pipeline_stages", ())
+    ]
     groups = []
     for group in kv_cache_config.kv_cache_groups:
-        layers = []
-        for spec in group_layer_specs(group).values():
-            layers.append((type(spec).__name__, spec.block_size, spec.page_size_bytes))
-        groups.append(layers)
-    return hashlib.sha256(repr(groups).encode()).hexdigest()[:16]
+        specs = group_layer_specs(group)
+        layers = [
+            (
+                type(spec).__name__,
+                spec.block_size,
+                spec.page_size_bytes,
+                group_sliding_window(group, spec),
+            )
+            for spec in specs.values()
+        ]
+        groups.append(
+            (
+                is_scratch_group(group, store_replay_windows=store_replay_windows),
+                get_group_prefix_replay_tokens(group),
+                layers,
+                [sum(name in stage for name in specs) for stage in stage_layers],
+            )
+        )
+    signature = repr((_KV_LAYOUT_TAG_VERSION, groups))
+    return hashlib.sha256(signature.encode()).hexdigest()[:16]
 
 
 _MAX_LCM_EXPANSION_FACTOR = 4
@@ -938,7 +975,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # revision, so unpinned engines keep their existing cache namespace.
         self._revision_tag = _revision_cache_token(vllm_config) or ""
         self._kv_dtype_tag = _kv_dtype_tag(vllm_config)
-        self._kv_layout_tag = _kv_layout_tag(kv_cache_config)
+        self._kv_layout_tag = _kv_layout_tag(
+            kv_cache_config, store_replay_windows=self._store_replay_windows
+        )
 
         self._can_store = vllm_config.kv_transfer_config.is_kv_producer
         self._save_decode_cache = vllm_config.kv_transfer_config.get_from_extra_config(
@@ -1067,11 +1106,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         logger.info(
             "Resolved LMCache MP geometry: group_tokens_per_block=%s, "
-            "scheduler_block_size=%d, cache_model_name=%s, revision=%s",
+            "scheduler_block_size=%d, cache_model_name=%s, revision=%s, "
+            "kv_layout=%s",
             group_tokens_per_block,
             scheduler_block_size,
             cache_model_name,
             self._revision_tag or "-",
+            self._kv_layout_tag or "-",
         )
 
         assert vllm_config.parallel_config.world_size % n_servers == 0, (

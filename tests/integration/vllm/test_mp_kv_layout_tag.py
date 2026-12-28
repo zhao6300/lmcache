@@ -67,6 +67,41 @@ def _config(num_layers: int, **spec_kwargs) -> SimpleNamespace:
     return SimpleNamespace(kv_cache_groups=[group])
 
 
+_needs_manager_configs = pytest.mark.skipif(
+    not hasattr(kci, "KVCacheGroup"),
+    reason="needs vLLM's per-group manager configs and pipeline stages",
+)
+
+
+def _window_config(window: int = 128, **params) -> SimpleNamespace:
+    """A one-group sliding-window config; `params` are SlidingWindowManager's."""
+    # Third Party
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+    spec = kci.MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=512, dtype=torch.bfloat16
+    )
+    group = kci.KVCacheGroup.from_layers(
+        {
+            f"layer.{i}": SlidingWindowManager.layer_config(
+                spec, sliding_window=window, **params
+            )
+            for i in range(20)
+        }
+    )
+    return SimpleNamespace(kv_cache_groups=[group])
+
+
+def _split(config: SimpleNamespace, *stage_sizes: int) -> SimpleNamespace:
+    """`config` spread over pipeline stages of `stage_sizes` consecutive layers."""
+    stages, start = [], 0
+    for size in stage_sizes:
+        layers = frozenset(f"layer.{i}" for i in range(start, start + size))
+        stages.append(kci.KVCacheStage(bytes_per_block=1, layers=layers))
+        start += size
+    return SimpleNamespace(**vars(config), pipeline_stages=tuple(stages))
+
+
 def _apply(tag: str, configs: dict[str, object] | None) -> dict[str, object] | None:
     connector = SimpleNamespace(_kv_layout_tag=tag)
     tracker = SimpleNamespace(request_id="req", request_configs=configs)
@@ -89,6 +124,42 @@ def test_the_same_layout_gives_the_same_tag():
     tag = _kv_layout_tag(_config(10))
     assert tag == _kv_layout_tag(_config(10))
     assert len(tag) == 16
+
+
+@_needs_manager_configs
+def test_the_pipeline_split_changes_the_tag():
+    """A worker stores its own stage's layers under a kv rank that does not
+    depend on the split: 20/20, 21/19 and one stage hold different layers."""
+    config = _config(40)
+    tags = {_kv_layout_tag(_split(config, *sizes)) for sizes in [(20, 20), (21, 19)]}
+    tags.add(_kv_layout_tag(_split(config, 40)))
+    assert len(tags) == 3
+
+
+@_needs_manager_configs
+def test_how_a_window_is_kept_changes_the_tag():
+    """Equal pages, different rows: a prefix-cached window, a replayed one, one
+    rebuilt by another group's replay, and a wider window."""
+    configs = [
+        _window_config(),
+        _window_config(bounded_replay=True),
+        _window_config(rebuilt_by_replay=True),
+        _window_config(256),
+    ]
+    tags = {_kv_layout_tag(c, store_replay_windows=True) for c in configs}
+    assert len(tags) == len(configs)
+
+
+@_needs_manager_configs
+def test_storing_replay_windows_changes_the_tag_of_replaying_models_only():
+    """The switch turns the replay groups into object groups of their own,
+    which renumbers the object groups after them; other models keep theirs."""
+    replaying = _window_config(bounded_replay=True)
+    assert _kv_layout_tag(replaying, store_replay_windows=True) != _kv_layout_tag(
+        replaying
+    )
+    plain = _window_config()
+    assert _kv_layout_tag(plain, store_replay_windows=True) == _kv_layout_tag(plain)
 
 
 def test_no_config_sends_no_tag():
